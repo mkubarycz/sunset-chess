@@ -104,17 +104,20 @@ function setupCamera() {
     lineTo: vi.fn(),
     closePath: vi.fn(),
     stroke: vi.fn(),
-    getImageData: vi.fn((_x: number, _y: number, width: number, height: number) => ({
-      data: Uint8ClampedArray.from(
-        { length: width * height * 4 },
-        (_, index) => index % 4 === 3
-          ? 255
-          : (((Math.floor(index / 4) % width) * 17
-            + Math.floor(Math.floor(index / 4) / width) * 29) % 256),
-      ),
-      width,
-      height,
-    })),
+    getImageData: vi.fn((_x: number, _y: number, width: number, height: number) => {
+      const data = new Uint8ClampedArray(width * height * 4)
+      let index = 0
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const value = (x * 17 + y * 29) % 256
+          data[index++] = value
+          data[index++] = value
+          data[index++] = value
+          data[index++] = 255
+        }
+      }
+      return { data, width, height }
+    }),
   }
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as never)
   return { stream, track, getUserMedia, callbacks, context }
@@ -838,6 +841,8 @@ describe('scanner and player producer', () => {
   })
 
   it('keeps lower-resolution tracking running while decode is pending without a queue', async () => {
+    let now = 1_000
+    vi.spyOn(performance, 'now').mockImplementation(() => now)
     const camera = setupCamera()
     const worker = new FakeWorker()
     renderWithCamera(<App
@@ -852,14 +857,17 @@ describe('scanner and player producer', () => {
     })
 
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
-    act(() => camera.callbacks.shift()?.(performance.now() + 400))
+    now = 1_400
+    act(() => camera.callbacks.shift()?.(now))
     const request = worker.postMessage.mock.calls[0][0] as DecodeRequest
     expect(camera.context.drawImage).toHaveBeenCalledTimes(2)
 
-    act(() => camera.callbacks.shift()?.(performance.now() + 500))
+    now = 1_500
+    act(() => camera.callbacks.shift()?.(now))
     expect(camera.context.drawImage).toHaveBeenCalledTimes(3)
     expect(camera.context.drawImage).toHaveBeenCalledWith(video, 0, 0, 640, 360)
 
+    now = 1_503
     act(() => worker.respond({
       type: 'result',
       id: request.id,
@@ -867,11 +875,15 @@ describe('scanner and player producer', () => {
       detections: [],
       elapsedMs: 3,
     }))
-    act(() => camera.callbacks.shift()?.(performance.now() + 510))
+    now = 1_510
+    act(() => camera.callbacks.shift()?.(now))
     expect(camera.context.drawImage).toHaveBeenCalledWith(video, 0, 0, 640, 360)
   })
 
   it('registers the first decode to its source frame, replays it, and never queues optical frames', async () => {
+    vi.useFakeTimers()
+    let now = 1_000
+    vi.spyOn(performance, 'now').mockImplementation(() => now)
     const camera = setupCamera()
     const decoder = new FakeWorker()
     const optical = new FakeOpticalWorker()
@@ -886,12 +898,14 @@ describe('scanner and player producer', () => {
       videoHeight: { configurable: true, value: 1080 },
       readyState: { configurable: true, value: HTMLMediaElement.HAVE_CURRENT_DATA },
     })
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
-    await act(async () => undefined)
+    await act(async () => vi.advanceTimersByTimeAsync(0))
+    expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code')
 
-    const decodeCapturedAt = performance.now() + 400
+    now = 1_400
+    const decodeCapturedAt = now
     act(() => camera.callbacks.shift()?.(decodeCapturedAt))
     const decode = decoder.postMessage.mock.calls[0][0] as DecodeRequest
+    now += 5
     await act(async () => decoder.respond({
       type: 'result',
       id: decode.id,
@@ -906,7 +920,8 @@ describe('scanner and player producer', () => {
       elapsedMs: 5,
     }))
 
-    act(() => camera.callbacks.shift()?.(performance.now() + 500))
+    now = decodeCapturedAt + 100
+    act(() => camera.callbacks.shift()?.(now))
     const reanchor = optical.postMessage.mock.calls
       .map(([request]) => request as OpticalFlowRequest)
       .find((request) => request.type === 'reanchor')
@@ -927,10 +942,16 @@ describe('scanner and player producer', () => {
         ]),
       }],
     })
-    act(() => camera.callbacks.shift()?.(performance.now() + 600))
+    expect(reanchor.anchors[0].frames.map(({ capturedAt }) => capturedAt))
+      .toEqual([decodeCapturedAt, decodeCapturedAt + 100])
+    now = decodeCapturedAt + 200
+    act(() => camera.callbacks.shift()?.(now))
     expect(optical.postMessage.mock.calls.filter(([request]) => request.type === 'reanchor'))
       .toHaveLength(1)
-    act(() => optical.respond({
+    expect(optical.postMessage.mock.calls.filter(([request]) => request.type === 'frame'))
+      .toHaveLength(0)
+    now += 4
+    await act(async () => optical.respond({
       type: 'result',
       id: reanchor.id,
       generation: reanchor.generation,
@@ -938,9 +959,11 @@ describe('scanner and player producer', () => {
       elapsedMs: 4,
       diagnostics: { accepted: 0, rejected: 0, rejectionReasons: [] },
     }))
-    act(() => camera.callbacks.shift()?.(performance.now() + 700))
-    expect(optical.postMessage.mock.calls.filter(([request]) => request.type === 'frame'))
-      .toHaveLength(1)
+    now = decodeCapturedAt + 300
+    act(() => camera.callbacks.shift()?.(now))
+    const frames = optical.postMessage.mock.calls.filter(([request]) => request.type === 'frame')
+    expect(frames).toHaveLength(1)
+    expect(frames[0][0]).toMatchObject({ capturedAt: now, width: 640, height: 360 })
   })
 
   it('reports negotiated camera settings, optional tuning, and opt-in zoom', async () => {
