@@ -97,8 +97,15 @@ The Commander must configure:
   match `azure.json`. The client ID is a separate release OIDC principal, **not**
   the application's web registration or runtime managed identity.
 - Federated credential issuer `https://token.actions.githubusercontent.com`,
-  audience `api://AzureADTokenExchange`, subject
-  `repo:mkubarycz/sunset-chess:environment:azure-release`.
+  audience `api://AzureADTokenExchange`, and the exact subject from the
+  repository's active OIDC configuration. Inspect it with
+  `gh api repos/mkubarycz/sunset-chess/actions/oidc/customization/sub`.
+  This repository has `use_immutable_subject: true`; its verified subject is
+  `repo:mkubarycz@6887372/sunset-chess@1396642457:environment:azure-release`.
+  Use the verified `sub_claim_prefix` plus `:environment:azure-release`, and
+  compare it with Azure login's subject metadata without printing the OIDC token.
+  Do not assume the older name-only subject or disable immutable subjects to
+  make an incorrect credential match.
 - ACR repository-scoped image push/pull (e.g. `AcrPush` at the named registry
   under RBAC mode, or equivalent repository writer under ABAC), plus registry
   nonsecret metadata read.
