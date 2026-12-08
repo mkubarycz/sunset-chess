@@ -1128,6 +1128,7 @@ describe('scanner and player producer', () => {
   })
 
   it('reveals dual-player result targets, suppresses check-in, and submits once after the hold', async () => {
+    vi.useFakeTimers()
     const camera = setupCamera()
     let now = 1_000
     vi.spyOn(performance, 'now').mockImplementation(() => now)
@@ -1193,7 +1194,8 @@ describe('scanner and player producer', () => {
       clientHeight: { configurable: true, value: 300 },
       readyState: { configurable: true, value: HTMLMediaElement.HAVE_CURRENT_DATA },
     })
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
+    await act(async () => vi.advanceTimersByTimeAsync(0))
+    expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code')
 
     for (let index = 0; index < 2; index += 1) {
       now += 100
@@ -1211,16 +1213,17 @@ describe('scanner and player producer', () => {
     expect(within(compactWinner).getByText('White: hold QR here'))
       .toHaveAttribute('aria-hidden', 'true')
     expect(screen.getByRole('group', { name: 'Black, right lane, choose loser' })).toBeInTheDocument()
+    expect(finalizeGame).not.toHaveBeenCalled()
     for (let index = 0; index < 21; index += 1) {
       now += 100
       await act(async () => camera.callbacks.shift()?.(now))
     }
-    await waitFor(() => expect(finalizeGame).toHaveBeenCalledWith(
+    expect(finalizeGame).toHaveBeenCalledWith(
       1, '1-0', expect.any(AbortSignal),
-    ))
+    )
     expect(finalizeGame).toHaveBeenCalledTimes(1)
     expect(checkInPlayer).not.toHaveBeenCalled()
-    expect(await screen.findByText('White 714(+14) def. Black 686(-14)')).toBeInTheDocument()
+    expect(screen.getByText('White 714(+14) def. Black 686(-14)')).toBeInTheDocument()
     expect(screen.getByTestId('camera-interaction-layer')).toHaveClass('is-visible')
     const completedPlayerDetection = {
       rawValue: payload(1001, 'White'),
@@ -1248,9 +1251,11 @@ describe('scanner and player producer', () => {
     }
     expect(finalizeGame).toHaveBeenCalledTimes(1)
     expect(checkInPlayer).not.toHaveBeenCalled()
-    await waitFor(() =>
-      expect(screen.queryByText('White 714(+14) def. Black 686(-14)'))
-          .not.toBeInTheDocument())
+    await act(async () => vi.advanceTimersByTimeAsync(99))
+    expect(screen.getByText('White 714(+14) def. Black 686(-14)')).toBeInTheDocument()
+    await act(async () => vi.advanceTimersByTimeAsync(1))
+    expect(screen.queryByText('White 714(+14) def. Black 686(-14)')).not.toBeInTheDocument()
+    expect(screen.getByTestId('camera-interaction-layer')).toHaveClass('is-hidden')
     detections = [completedPlayerDetection, newPlayerDetection]
     for (let index = 0; index < 2; index += 1) {
       now += 100
@@ -1272,7 +1277,7 @@ describe('scanner and player producer', () => {
       now += 100
       await act(async () => camera.callbacks.shift()?.(now))
     }
-    await waitFor(() => expect(checkInPlayer).toHaveBeenCalledTimes(1))
+    expect(checkInPlayer).toHaveBeenCalledTimes(1)
     expect(checkInPlayer).toHaveBeenCalledWith(
       expect.objectContaining({ playerId: 1002 }),
       expect.any(AbortSignal),
