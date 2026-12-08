@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from 'react'
 import {
   featuredFirst,
@@ -301,6 +302,7 @@ function classifyCameraError(error: unknown): CameraState {
 }
 
 interface AppProps {
+  headerActions?: ReactNode
   workerFactory?: () => Worker
   jsQrWorkerFactory?: () => Worker
   openCvWorkerFactory?: () => Worker
@@ -539,6 +541,7 @@ async function defaultMoveWaitingPlayer(
 }
 
 export default function App({
+  headerActions,
   workerFactory = createQrWorker,
   jsQrWorkerFactory = createJsQrWorker,
   openCvWorkerFactory = createOpenCvWorker,
@@ -3697,6 +3700,7 @@ export default function App({
                 onDebugChange={(showDebugTools) => updatePreferences({ showDebugTools })}
                 error={settingsError}
               />
+              {headerActions}
             </div>
           </header>
 

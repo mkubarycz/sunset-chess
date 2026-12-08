@@ -4,6 +4,31 @@ import { useEffect, useState } from 'react'
 export function AuthSession() {
   const [expiresAt, setExpiresAt] = useState<number | null>(null)
   const [expired, setExpired] = useState(false)
+  const [signingOut, setSigningOut] = useState(false)
+  const [signOutError, setSignOutError] = useState('')
+
+  const signOut = async () => {
+    if (signingOut) return
+    setSigningOut(true)
+    setSignOutError('')
+    try {
+      const response = await fetch('/auth/logout', {
+        method: 'POST',
+        // CORS mode preserves Origin under no-referrer, even for this same-origin URL.
+        mode: 'cors',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'follow',
+      })
+      if (!response.ok || response.url !== new URL('/auth/signed-out', location.origin).href) {
+        throw new Error('Sign-out was not confirmed.')
+      }
+      location.assign('/auth/signed-out')
+    } catch {
+      setSignOutError('Could not sign out. Please try again.')
+      setSigningOut(false)
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController()
@@ -53,7 +78,7 @@ export function AuthSession() {
 
   if (expired) {
     return (
-      <aside role="alert" aria-label="Microsoft session expired">
+      <aside className="auth-session auth-session-notice" role="alert" aria-label="Microsoft session expired">
         Your session expired. Changes cannot be saved until you{' '}
         <a href="/auth/login">sign in with Microsoft again</a>.
       </aside>
@@ -61,8 +86,12 @@ export function AuthSession() {
   }
   if (expiresAt === null) return null
   return (
-    <form method="post" action="/auth/logout" aria-label="Microsoft session">
-      <button type="submit" className="secondary">Sign out</button>
-    </form>
+    <div className="auth-session" role="group" aria-label="Microsoft session">
+      <button type="button" className="secondary" disabled={signingOut}
+        aria-busy={signingOut} onClick={() => void signOut()}>
+        {signingOut ? 'Signing out...' : 'Sign out'}
+      </button>
+      {signOutError && <p className="auth-session-message" role="alert">{signOutError}</p>}
+    </div>
   )
 }

@@ -2453,7 +2453,8 @@ describe('ongoing games', () => {
   })
 
   it('renders the global Ongoing Games rail inside the leaderboard tab', async () => {
-    render(<App fetchGames={vi.fn().mockResolvedValue([game])} gamesPollIntervalMs={60_000} />)
+    const view = render(<App headerActions={<button type="button">Session controls</button>}
+      fetchGames={vi.fn().mockResolvedValue([game])} gamesPollIntervalMs={60_000} />)
     await userEvent.click(screen.getByRole('tab', { name: 'Leaderboard' }))
     const ongoingList = await screen.findByRole('region', { name: 'Ongoing games' })
     expect(screen.getByRole('heading', { level: 1, name: 'Sunset Chess' })).toHaveClass('visually-hidden')
@@ -2470,6 +2471,10 @@ describe('ongoing games', () => {
     expect(document.querySelector('.scanner-card, .center-stage, .right-rail')).not.toBeInTheDocument()
     const leaderboard = document.querySelector<HTMLElement>('.leaderboard')
     expect(main).toContainElement(document.querySelector('.brand-header'))
+    expect(document.querySelector('.brand-header')).toContainElement(
+      screen.getByRole('button', { name: 'Session controls' }),
+    )
+    expect([...view.container.children]).toEqual([screen.getByRole('main')])
     expect(document.querySelector('.scanner-panel')).not.toBeInTheDocument()
     expect(main).toContainElement(leaderboard)
     expect(ongoingColumn).toContainElement(liveGames)
