@@ -38,6 +38,7 @@ jobs:
       - run: npm ci
       # HTTP integration tests need built assets and write dist; keep these sequential.
       - run: npm run build
+      - run: npm run typecheck:tests
       - run: npm test -- --maxWorkers=2 --testTimeout=30000
         env:
           TEST_DATABASE_URL: postgresql://sunset_test:synthetic-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sunset_test

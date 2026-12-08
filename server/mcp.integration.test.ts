@@ -1029,12 +1029,17 @@ describe('Sunset Chess HTTP and MCP', () => {
       'game-result-set': { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     });
     const byName = Object.fromEntries(tools.tools.map((tool) => [tool.name, tool]));
+    const playerCreateProperties = byName['player-create'].inputSchema.properties;
+    const gameCreateProperties = byName['game-create'].inputSchema.properties;
+    if (!playerCreateProperties || !gameCreateProperties) {
+      throw new Error('Creation tools must advertise input schema properties.');
+    }
     expect(byName['player-create'].description).toContain('natural-language request');
-    expect(Object.keys(byName['player-create'].inputSchema.properties)).toEqual(['name']);
+    expect(Object.keys(playerCreateProperties)).toEqual(['name']);
     expect(byName['player-upsert'].description).toContain('known ID');
     expect(byName['player-check-in'].description).toContain('oldest waiting game');
     expect(byName['game-create'].description).toContain('automatically assigns');
-    expect(Object.keys(byName['game-create'].inputSchema.properties).sort())
+    expect(Object.keys(gameCreateProperties).sort())
       .toEqual(['blackPlayerId', 'whitePlayerId']);
     const aliceResult = await app.client.callTool({ name: 'player-create', arguments: { name: 'Alice' } });
     const alice = (aliceResult.structuredContent as { player: { id: number; name: string } }).player;

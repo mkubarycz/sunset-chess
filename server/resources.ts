@@ -63,14 +63,15 @@ export class ResourceService {
     let resources: ResourceEnvelope[];
     switch (kind) {
       case 'player':
-        resources = await Promise.all((await this.repository.listPlayers()).map((player) => this.player(player)));
+        resources = await Promise.all((await this.repository.listPlayers())
+          .slice(0, limit).map((player) => this.player(player)));
         break;
       case 'club-session':
         resources = (await this.repository.listClubSessions()).map((session) => this.session(session));
         break;
       case 'check-in':
         resources = await Promise.all((await this.repository.listCheckIns(query.eventId, query.playerId))
-          .map((checkIn) => this.checkIn(checkIn)));
+          .slice(0, limit).map((checkIn) => this.checkIn(checkIn)));
         break;
       case 'game':
         resources = (await this.repository.listGames())
@@ -83,7 +84,7 @@ export class ResourceService {
         break;
       case 'pairing-cohort':
         resources = await Promise.all((await this.repository.listPairingCohorts(query.eventId, query.playerId))
-          .map((cohort) => this.pairingCohort(cohort)));
+          .slice(0, limit).map((cohort) => this.pairingCohort(cohort)));
         break;
     }
     return resources.slice(0, limit);

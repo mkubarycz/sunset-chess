@@ -33,9 +33,15 @@ export class SupervisedLoopback implements ILoopbackClient {
         res.setHeader('cache-control', 'no-store');
         res.setHeader('referrer-policy', 'no-referrer');
         res.setHeader('content-type', 'text/plain; charset=utf-8');
-        const url = new URL(req.url ?? '/', this.getRedirectUri());
         if (req.method !== 'GET' || req.headers.host !== new URL(this.getRedirectUri()).host
           || (req.url?.length ?? 0) > 16_384) {
+          res.writeHead(400).end('Invalid sign-in callback.');
+          return;
+        }
+        let url: URL;
+        try {
+          url = new URL(req.url ?? '/', this.getRedirectUri());
+        } catch {
           res.writeHead(400).end('Invalid sign-in callback.');
           return;
         }

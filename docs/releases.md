@@ -30,8 +30,9 @@ The Azure subscription is still development/evaluation, not production licensing
    development Entra audience and synthetic data by default. An explicitly
    requested or confirmed-assignment [private Azure DB refresh](database-refresh.md)
    can support local development/manual testing; automated tests stay synthetic.
-5. Run `npm ci`, `npm run test:local -- --maxWorkers=2`, `npm run build`, and
-   `npm run lint`, sequentially; then `npm audit --omit=dev --audit-level=high`.
+5. Run `npm ci`, `npm run build`, `npm run typecheck:tests`,
+   `npm run test:local -- --maxWorkers=2`, and `npm run lint`, sequentially;
+   then `npm audit --omit=dev --audit-level=high`.
    Test URLs must name an explicitly disposable loopback PostgreSQL instance,
    not a refreshed private-data database. For frontend iteration use `npm run
    dev` alongside the server as appropriate; never bypass Entra. Camera remains

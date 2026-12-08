@@ -98,4 +98,16 @@ describe('supervised delegated agent login helper', () => {
     await expect(listener.listenForAuthCode()).rejects.toThrow('timed out');
     expect(() => listener.getRedirectUri()).toThrow('not ready');
   });
+
+  it('rejects a malformed raw HTTP target without aborting the pending sign-in', async () => {
+    const listener = new SupervisedLoopback('synthetic-state');
+    listeners.push(listener);
+    const received = listener.listenForAuthCode();
+    const malformed = await callback(listener, '//[');
+    expect(malformed.status).toBe(400);
+    expect(malformed.body).toBe('Invalid sign-in callback.');
+    const accepted = await callback(listener, '/?code=synthetic-code&state=synthetic-state');
+    expect(accepted.status).toBe(303);
+    expect(await received).toEqual({ code: 'synthetic-code', state: 'synthetic-state' });
+  });
 });

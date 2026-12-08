@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   ApplicationContractSchema,
@@ -32,6 +32,33 @@ async function fixture() {
 
 
 describe('Sunset Chess application contract', () => {
+  it.each(['player', 'check-in', 'pairing-cohort'] as const)(
+    'enriches only the limited ordered %s rows after relationship filtering', async (kind) => {
+      const { repository, resources } = await fixture();
+      for (let id = 1000; id < 1003; id++) await repository.upsertPlayer(id, `Player ${id}`);
+      const firstSession = await repository.createClubSession('First synthetic session');
+      for (let id = 1000; id < 1003; id++) {
+        await repository.checkInPlayer({ id, name: `Player ${id}` }, undefined, undefined, firstSession.id);
+      }
+      await repository.closeClubSession(firstSession.id, 'cancel');
+      const secondSession = await repository.createClubSession('Second synthetic session');
+      for (let id = 1000; id < 1003; id++) {
+        await repository.checkInPlayer({ id, name: `Player ${id}` }, undefined, undefined, secondSession.id);
+      }
+      const eventId = kind === 'check-in' ? firstSession.id : secondSession.id;
+      const query = kind === 'player' ? {} : { eventId };
+      const expected = await resources.query(kind, { ...query, limit: 3 });
+      expect(expected).toHaveLength(3);
+      const enrichment = kind === 'player' ? vi.spyOn(repository, 'listRatingEvents')
+        : kind === 'check-in' ? vi.spyOn(repository, 'getPlayer')
+          : vi.spyOn(repository, 'getClubSession');
+      const limited = await resources.query(kind, { ...query, limit: 1 });
+      expect(limited).toEqual(expected.slice(0, 1));
+      expect(enrichment).toHaveBeenCalledTimes(1);
+      if (kind !== 'player') expect(limited[0].relationships.session).toBe(String(eventId));
+    },
+  );
+
   it('advertises and applies empty-session soft deletion without exposing retained cohorts', async () => {
     const { db, resources } = (await fixture());
     (await resources.create('player', { id: 1000, name: 'Alice' }));
@@ -128,7 +155,7 @@ describe('Sunset Chess application contract', () => {
       schema: z.ZodType;
       valid: Record<string, unknown>;
       invalid: Record<string, unknown>;
-      setup?: (resources: ResourceService) => string;
+      setup?: (resources: ResourceService) => Promise<string>;
     };
     const cases: OperationCase[] = [
       {
