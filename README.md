@@ -71,6 +71,12 @@ runs both development containers. [compose.yaml](compose.yaml) uses only ports
 4180/55432, containers prefixed `sunset-chess-cloud-development`, and its own
 PostgreSQL volume. It does not reference port 4176 or either legacy volume.
 
+Use <http://localhost:4180> for authenticated browser development and manual tests.
+After code changes, stop only your own development server, rebuild, and restart
+`npm run dev:server` before refreshing the page. `npm run dev` starts standalone
+Vite without an authentication/API proxy; it is not the supported authenticated
+workflow.
+
 `npm run test:local` loads the explicit `TEST_DATABASE_URL` from `.env`. Database
 tests accept only a loopback server and create/drop uniquely named test schemas;
 they never fall back to the application or cloud connection URL. Do not run
@@ -603,17 +609,13 @@ There is intentionally no PNG download action.
 
 ## Development
 
-```sh
-npm install
-npm run dev
-npm run build && npm start
-npm test
-npm run lint
-npm run build
-```
+Follow [Local development](#local-development) above for the authenticated
+PostgreSQL setup, run commands, and isolated tests. Serve the application from
+the Node HTTP server's origin, not the standalone Vite port.
 
-Camera access requires HTTPS or localhost. The app asks for permission automatically
-when mounted and starts a muted, inline preview. The request uses ideals rather than
+Camera access requires HTTPS or localhost. The app starts with the camera off and
+asks for permission only after **Start camera** or an explicit camera-scanning
+action, then starts a muted, inline preview. The request uses ideals rather than
 exact/minimum resolution constraints, so lower-capability webcams can still negotiate.
 After acquisition, the app requests continuous focus, exposure, and white balance only
 when each mode is advertised by `getCapabilities()`, then reads back `getSettings()`.

@@ -34,9 +34,12 @@ The Azure subscription is still development/evaluation, not production licensing
    `npm run test:local -- --maxWorkers=2`, and `npm run lint`, sequentially;
    then `npm audit --omit=dev --audit-level=high`.
    Test URLs must name an explicitly disposable loopback PostgreSQL instance,
-   not a refreshed private-data database. For frontend iteration use `npm run
-   dev` alongside the server as appropriate; never bypass Entra. Camera remains
-   off until an explicit user action.
+   not a    refreshed private-data database. For frontend iteration, stop only your own
+   development server, rebuild, and restart `npm run dev:server` following
+   [local development](../README.md#local-development). Use the Node HTTP origin
+   at `http://localhost:4180`; standalone `npm run dev` has no authentication/API
+   proxy and is not the supported authenticated workflow. Never bypass Entra.
+   Camera remains off until an explicit user action.
 
 ## Review, merge, tag
 
