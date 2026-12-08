@@ -1,4 +1,4 @@
-# Sunset Chess 1.4
+# Sunset Chess 1.0.0
 
 A QR camera scanner with PostgreSQL persistence, Microsoft Entra sign-in, and an
 HTTP/MCP control plane. Camera frames remain in the browser.
@@ -53,8 +53,10 @@ Git-ignored `.env` and supply a **separate development Entra registration** with
 the web callback `http://localhost:4180/auth/callback`. Generate the session key
 with `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"`.
 Use a random hexadecimal PostgreSQL development password in both connection
-URLs. Never copy production database records or production client secrets into
-routine development.
+URLs. Routine development and every automated test use synthetic/disposable
+data. Only an explicitly requested, private local investigation may use a
+[guarded Azure database refresh](docs/database-refresh.md). Never copy cloud
+client secrets, upload the refresh, or connect tests to it.
 
 ```sh
 npm ci
@@ -88,7 +90,17 @@ client secret. Development and cloud use different API audiences.
 
 ### Cloud deployment and recovery
 
-After tests, build, and lint pass, use:
+Release tags on main use the [reviewed GitHub Actions release pipeline](docs/releases.md).
+Start every new version from a clean branch rebased onto the latest main **before**
+bumping its version. The first cloud release is `v1.0.0`; older 1.4 references
+below document protected, independent SQLite history, not the current release.
+The signed-in Settings menu displays the package version; anonymous `/health`
+returns only service/database readiness, product `version`, and build `revision`.
+Storage, QR, and resource-contract protocol versions are independent.
+
+Normal releases deploy automatically from a reviewed main tag. Only for an
+explicitly authorized manual recovery/debug deployment, after tests, build, and
+lint pass, use:
 
 ```sh
 npm run deploy:azure -- --confirm-resource-group rg-sunset-chess-online-eastus

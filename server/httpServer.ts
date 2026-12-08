@@ -11,6 +11,7 @@ import { createMcpServer } from './mcp.js';
 import type { ChessRepository } from './repository.js';
 import { ResourceService } from './resources.js';
 import type { SunsetAuthentication } from './auth.js';
+import { productVersion, sourceRevision } from './version.js';
 
 const mimeTypes: Record<string, string> = {
   '.css': 'text/css; charset=utf-8',
@@ -143,7 +144,10 @@ export function createSunsetServer(
       if (url.pathname === '/health') {
         if (req.method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed.' });
         (await checkDatabase(db));
-        return sendJson(res, 200, { ok: true, service: 'sunset-chess', database: 'available' });
+        return sendJson(res, 200, {
+          ok: true, service: 'sunset-chess', database: 'available',
+          version: productVersion, revision: sourceRevision,
+        });
       }
       if (security.auth && !await security.auth.handle(req, res, url)) return;
       if (url.pathname === '/api/contract' || url.pathname === '/.well-known/sunset-chess-contract') {
@@ -186,11 +190,19 @@ export function createSunsetServer(
       }
       if (url.pathname === '/mcp') {
         if (req.method !== 'POST') return sendJson(res, 405, { error: 'MCP requires POST.' });
-        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+        let body: unknown;
+        try {
+          body = await parseJson(req, 64 * 1024);
+        } catch (error) {
+          return sendJson(res, 400, { error: error instanceof Error ? error.message : 'Invalid JSON body.' });
+        }
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: undefined, maxRequestBodySize: 64 * 1024,
+        });
         const server = createMcpServer(repository);
         res.on('close', () => void transport.close());
         await server.connect(transport);
-        await transport.handleRequest(req, res, await parseJson(req));
+        await transport.handleRequest(req, res, body);
         return;
       }
       if (url.pathname === '/api/sessions') {

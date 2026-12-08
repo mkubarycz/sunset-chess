@@ -68,6 +68,43 @@ async function fixture() {
 }
 
 describe('Sunset Chess HTTP and MCP', () => {
+  it('bounds MCP collection inputs before resource validation and remains responsive', async () => {
+    const app = await fixture();
+    try {
+      const boundary = await app.client.callTool({
+        name: 'player-list',
+        arguments: Object.fromEntries(Array.from({ length: 256 }, (_, index) => [`field${index}`, null])),
+      });
+      expect(boundary.isError).not.toBe(true);
+      const overBoundary = await app.client.callTool({
+        name: 'player-list',
+        arguments: Object.fromEntries(Array.from({ length: 257 }, (_, index) => [`field${index}`, null])),
+      });
+      expect(overBoundary.isError).toBe(true);
+      const oversized = await app.client.callTool({
+        name: 'resource-create',
+        arguments: { kind: 'player', spec: { unexpected: Array.from({ length: 257 }, () => null) } },
+      });
+      expect(oversized.isError).toBe(true);
+      expect(oversized.content).toEqual([
+        expect.objectContaining({ type: 'text', text: expect.stringMatching(/maximum of 256 elements/) }),
+      ]);
+      expect(await app.repository.listPlayers()).toEqual([]);
+      const valid = await app.client.callTool({ name: 'player-list', arguments: {} });
+      expect(valid.isError).not.toBe(true);
+      expect(valid.structuredContent).toEqual({ players: [] });
+      const tooManyBytes = await fetch(`http://127.0.0.1:${app.port}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ padding: 'x'.repeat(64 * 1024) }),
+      });
+      expect(tooManyBytes.status).toBe(400);
+      expect(await tooManyBytes.json()).toEqual({ error: 'Request body is too large.' });
+    } finally {
+      await app.close();
+    }
+  });
+
   it('scopes attendance and enforces checkout through HTTP, MCP, and generic resources', async () => {
     const app = await (await fixture());
     try {
@@ -490,7 +527,7 @@ describe('Sunset Chess HTTP and MCP', () => {
         };
       }>;
     };
-    expect(contract.application.version).toBe('1.4.0');
+    expect(contract.application.version).toBe('1.0.0');
     expect(contract.resources).toHaveProperty('check-in');
     expect(Object.keys(contract.resources.game.schemas.createInput?.properties ?? {}).sort())
       .toEqual(['blackPlayerId', 'eventId', 'whitePlayerId']);
@@ -556,7 +593,7 @@ describe('Sunset Chess HTTP and MCP', () => {
 
     const discovered = await app.client.callTool({ name: 'contract-discover', arguments: {} });
     expect(discovered.structuredContent).toMatchObject({
-      application: { version: '1.4.0' },
+      application: { version: '1.0.0' },
       resources: { player: expect.any(Object) },
     });
     const queried = await app.client.callTool({
@@ -654,7 +691,11 @@ describe('Sunset Chess HTTP and MCP', () => {
 
   it('serves health, joined games API, static navigation, and JSON API errors', async () => {
     const app = await (await fixture());
-    expect((await fetch(`http://127.0.0.1:${app.port}/health`)).status).toBe(200);
+    const health = await fetch(`http://127.0.0.1:${app.port}/health`);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({
+      ok: true, version: '1.0.0', revision: process.env.SOURCE_REVISION ?? 'development',
+    });
     expect((await fetch(`http://127.0.0.1:${app.port}/`, {
       headers: { accept: 'text/html' },
     })).headers.get('content-type')).toContain('text/html');

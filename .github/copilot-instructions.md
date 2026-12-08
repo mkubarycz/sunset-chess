@@ -13,11 +13,22 @@
 - For cloud backups use native PostgreSQL tooling with the confirmed target,
   verify the snapshot through an isolated restore, and retain it outside live
   storage/worktrees. See [README](../README.md#cloud-deployment-and-recovery).
-- Use `npm run deploy:azure -- --confirm-resource-group <confirmed-group>` for
-  Azure delivery. Never substitute a legacy worktree's deployment command.
+- Use the reviewed main-tag GitHub Actions workflow for normal Azure delivery.
+  `deploy:azure` is only for explicitly authorized manual recovery/debug work,
+  never a substitute for a failed release pipeline or a legacy deployment.
 - Local development uses a different Entra application audience and synthetic
   data. Only explicitly approved delegated identities access APIs/MCP; do not
   add a local-auth bypass or enable app-only principals without approval.
+- Start each new version from a clean checkpoint and one topic worktree, fetching
+  and rebasing latest `origin/main` before bumping the package version or editing
+  the app. Follow [review/release instructions](../docs/releases.md): required
+  `Validate` CI, Copilot review and resolved threads, PR merge, then an immutable
+  main release tag. The Commander owns publishing and protected `azure-release`
+  delivery; no second human approver or policy bypass is required for the owner.
+- Only an explicitly requested private local investigation may refresh Azure
+  records into NEW isolated local storage using the
+  [guarded native refresh procedure](../docs/database-refresh.md).
+  Routine development/tests remain synthetic; CI never accesses cloud databases.
 
 ## Start of each development session
 

@@ -4,6 +4,7 @@ import { sunsetChessErrors } from './errors.js';
 import { sunsetChessEvents } from './events.js';
 import { genericResourceOperations } from './generic-operations.js';
 import { sunsetChessResources } from './registry.js';
+import { productVersion } from '../version.js';
 
 const OperationSchema = z.object({
   name: z.string(),
@@ -16,7 +17,7 @@ export const ApplicationContractSchema = z.object({
   application: z.object({
     id: z.literal('sunset-chess'),
     name: z.literal('Sunset Chess'),
-    version: z.literal('1.4.0'),
+    version: z.literal(productVersion),
     description: z.string(),
   }),
   envelope: z.object({
@@ -68,7 +69,7 @@ export const sunsetChessContract = ApplicationContractSchema.parse({
   application: {
     id: 'sunset-chess',
     name: 'Sunset Chess',
-    version: '1.4.0',
+    version: productVersion,
     description: 'Resource-oriented club chess pairing, game, and Elo ledger application.',
   },
   envelope: {

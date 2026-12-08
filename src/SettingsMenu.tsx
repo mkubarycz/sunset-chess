@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { version } from '../package.json'
 
 export function SettingsMenu({
   showDebugTools,
@@ -44,6 +45,7 @@ export function SettingsMenu({
       </button>
       {open && (
         <div id="settings-menu" role="menu" className="settings-menu">
+          <p>Sunset Chess {version}</p>
           <label>
             <input
               type="checkbox"

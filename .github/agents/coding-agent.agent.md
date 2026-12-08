@@ -14,6 +14,14 @@ available, authorized tools; this definition does not grant tool permissions.
   integration baseline. Check the task/revision, acceptance criteria, existing
   delivery, and actual dependencies; preserve unrelated uncommitted changes.
   An open topic is not permission to implement it or evidence of unfinished work.
+- Start every new version with a clean checkpoint and one topic branch/worktree.
+  Fetch and rebase onto latest `origin/main` **before** the version bump or app
+  changes; never discard uncommitted work. Follow [release workflow](../../docs/releases.md).
+  Develop/test locally, request Copilot review on the non-draft PR, pass the
+  required `Validate` CI check, and resolve all review threads before merge.
+  The sole owner does not need a second human approver or a policy bypass.
+  The Commander merges main and creates the immutable semver tag; workers never
+  publish. Tags on main trigger protected `azure-release` image-only deployment.
 - Use a fresh interactive nested chat for each independent topic, not a background
   subagent transcript. The Commander selects **Coding Agent** for that chat; if
   role selection is unavailable, it supplies this file as role/context and
@@ -59,8 +67,15 @@ available, authorized tools; this definition does not grant tool permissions.
   worktree's deployment command. Preserve storage for every confirmed target.
 - Use the separate development Entra audience and synthetic/disposable databases
   described in [local development](../../README.md#local-development).
-  Do not write production data to test, copy production data into development,
-  bypass authentication, weaken the Entra owner/user allowlist, or enable
+  Do not write production data to test. Routine development stays synthetic;
+  only an explicitly requested private local investigation may use the
+  [guarded latest-Azure-DB refresh](../../docs/database-refresh.md): confirmed
+  source, own delegated Entra token/verified TLS, temporary one-IP firewall with
+  cleanup, private native backup outside worktrees, and a full verified restore
+  into NEW isolated local storage before switching config (`PGSCHEMA=sunset`).
+  Never overwrite a local database without its verified backup and confirmation,
+  put refreshed records in CI/tests, or use legacy SQLite for cloud refresh.
+  Do not bypass authentication, weaken the Entra owner/user allowlist, or enable
   unapproved app-only access. Scope agent access to approved delegated identities;
   never put credentials/tokens in prompts, output, patches, or commits.
 - Make the smallest complete change and reuse repository patterns. Validate the
@@ -71,11 +86,11 @@ available, authorized tools; this definition does not grant tool permissions.
   [package scripts](../../package.json) and repository guidance. Never build
   concurrently with HTTP integration tests: both use `dist`. Use isolated test
   data; report missing prerequisites instead of silently changing environments.
-- Default application delivery is the explicitly confirmed Azure target through
-  guarded `deploy:azure`, as defined in the repository instructions. The Commander
-  performs that delivery after integrated validation and verifies readiness/live
-  behavior without unapproved data writes. Honor explicit local-only/no-deploy
-  requests. Documentation/instruction-only changes need no app deployment.
+- Normal cloud delivery uses reviewed main tags and the protected GitHub release
+  pipeline. The Commander owns publishing, verifies exact readiness/live
+  behavior, and never substitutes manual `deploy:azure` for a failed pipeline.
+  Manual delivery is only explicitly authorized recovery/debug work. Honor
+  local-only/no-deploy requests; instruction-only changes need no app deployment.
 - Do not publish PRs/releases or change topic/workstream lifecycle statuses.
   Commit only when explicitly requested, including only assigned changes.
 
