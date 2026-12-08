@@ -7,8 +7,9 @@ HTTP/MCP control plane. Camera frames remain in the browser.
 
 The current Azure-generated evaluation URL is
 <https://sunset-chess-online.thankfulsmoke-f2b8c401.northcentralus.azurecontainerapps.io>.
-The selected canonical URL is <https://sunsetchess.beachhousecoding.com>, pending
-DNS delegation, TLS binding, and the coordinated runtime/Entra cutover.
+The selected canonical URL is <https://sunsetchess.beachhousecoding.com>.
+DNS delegation, managed TLS, and matching runtime/Entra configuration are
+prerequisites for serving this URL.
 [azure.json](azure.json) identifies the subscription, tenant, application, managed
 identity, registry, and PostgreSQL database. The application uses North Central
 US consumption hosting; its PostgreSQL 16 B1ms database uses Central US because
