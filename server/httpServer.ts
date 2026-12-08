@@ -2,7 +2,7 @@ import { createReadStream, existsSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Database } from './database.js';
 import { z } from 'zod';
 import { sunsetChessContract } from './data-contract/index.js';
 import { checkDatabase } from './database.js';
@@ -10,6 +10,8 @@ import { DomainError, NotFoundError, StartedGameError, ValidationError } from '.
 import { createMcpServer } from './mcp.js';
 import type { ChessRepository } from './repository.js';
 import { ResourceService } from './resources.js';
+import type { SunsetAuthentication } from './auth.js';
+import { productVersion, sourceRevision } from './version.js';
 
 const mimeTypes: Record<string, string> = {
   '.css': 'text/css; charset=utf-8',
@@ -116,22 +118,38 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 export function createSunsetServer(
   repository: ChessRepository,
-  db: DatabaseSync,
+  db: Database,
   publicDirectory = resolve(process.cwd(), 'dist'),
+  security: { auth?: SunsetAuthentication; publicOrigin?: string } = {},
 ) {
+  const publicOrigin = security.auth?.publicOrigin ?? security.publicOrigin;
+  const publicAuthority = publicOrigin ? new URL(publicOrigin).host : undefined;
   const resources = new ResourceService(repository);
   return createServer(async (req, res) => {
     try {
-      if (!allowedHostAuthority(req.headers.host) || !allowedOriginValue(req.headers.origin)) {
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      // Default test/local behaviour is unchanged. Configured deployments accept only
+      // their canonical authority; loopback is additionally permitted for health probes.
+      const hostAllowed = publicAuthority
+        ? req.headers.host === publicAuthority
+          || (url.pathname === '/health' && allowedHostAuthority(req.headers.host))
+        : allowedHostAuthority(req.headers.host);
+      const originAllowed = publicOrigin
+        ? !req.headers.origin || req.headers.origin === publicOrigin
+        : allowedOriginValue(req.headers.origin);
+      if (!hostAllowed || !originAllowed) {
         sendJson(res, 403, { error: 'Forbidden host or origin.' });
         return;
       }
-      const url = new URL(req.url ?? '/', 'http://localhost');
       if (url.pathname === '/health') {
         if (req.method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed.' });
-        checkDatabase(db);
-        return sendJson(res, 200, { ok: true, service: 'sunset-chess', database: 'available' });
+        (await checkDatabase(db));
+        return sendJson(res, 200, {
+          ok: true, service: 'sunset-chess', database: 'available',
+          version: productVersion, revision: sourceRevision,
+        });
       }
+      if (security.auth && !await security.auth.handle(req, res, url)) return;
       if (url.pathname === '/api/contract' || url.pathname === '/.well-known/sunset-chess-contract') {
         if (req.method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed.' });
         return sendJson(res, 200, sunsetChessContract);
@@ -141,7 +159,7 @@ export function createSunsetServer(
         const kind = decodeURIComponent(resourceMatch[1]);
         const id = resourceMatch[2] === undefined ? undefined : decodeURIComponent(resourceMatch[2]);
         if (req.method === 'GET') {
-          if (id !== undefined) return sendJson(res, 200, { resource: resources.get(kind, id) });
+          if (id !== undefined) return sendJson(res, 200, { resource: (await resources.get(kind, id)) });
           const numberParameter = (name: string): number | undefined => {
             const value = url.searchParams.get(name);
             if (value === null) return undefined;
@@ -149,53 +167,61 @@ export function createSunsetServer(
             return Number(value);
           };
           return sendJson(res, 200, {
-            resources: resources.query(kind, {
+            resources: (await resources.query(kind, {
               limit: numberParameter('limit'),
               eventId: numberParameter('eventId'),
               playerId: numberParameter('playerId'),
-            }),
+            })),
           });
         }
         if (req.method === 'POST' && id === undefined) {
-          const created = resources.create(kind, await parseJson(req, 16_384));
+          const created = (await resources.create(kind, await parseJson(req, 16_384)));
           return sendJson(res, 201, created);
         }
         if (req.method === 'PATCH' && id !== undefined) {
           return sendJson(res, 200, {
-            resource: resources.update(kind, id, await parseJson(req, 16_384)),
+            resource: (await resources.update(kind, id, await parseJson(req, 16_384))),
           });
         }
         if (req.method === 'DELETE' && id !== undefined) {
-          return sendJson(res, 200, { resource: resources.delete(kind, id) });
+          return sendJson(res, 200, { resource: (await resources.delete(kind, id)) });
         }
         return sendJson(res, 405, { error: 'Method not allowed.' });
       }
       if (url.pathname === '/mcp') {
         if (req.method !== 'POST') return sendJson(res, 405, { error: 'MCP requires POST.' });
-        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+        let body: unknown;
+        try {
+          body = await parseJson(req, 64 * 1024);
+        } catch (error) {
+          return sendJson(res, 400, { error: error instanceof Error ? error.message : 'Invalid JSON body.' });
+        }
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: undefined, maxRequestBodySize: 64 * 1024,
+        });
         const server = createMcpServer(repository);
         res.on('close', () => void transport.close());
         await server.connect(transport);
-        await transport.handleRequest(req, res, await parseJson(req));
+        await transport.handleRequest(req, res, body);
         return;
       }
       if (url.pathname === '/api/sessions') {
         if (req.method === 'GET') {
-          return sendJson(res, 200, { sessions: repository.listClubSessions() });
+          return sendJson(res, 200, { sessions: (await repository.listClubSessions()) });
         }
         if (req.method === 'POST') {
-          return sendJson(res, 201, { session: repository.createClubSession() });
+          return sendJson(res, 201, { session: (await repository.createClubSession()) });
         }
         return sendJson(res, 405, { error: 'Method not allowed.' });
       }
       const sessionGamesMatch = url.pathname.match(/^\/api\/sessions\/(\d+)\/games$/);
       if (sessionGamesMatch) {
         if (req.method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed.' });
-        const session = repository.getClubSession(Number(sessionGamesMatch[1]));
+        const session = (await repository.getClubSession(Number(sessionGamesMatch[1])));
         return sendJson(res, 200, {
           games: [
-            ...repository.listJoinedGames('ongoing', undefined, session.id),
-            ...repository.listJoinedGames('finished', undefined, session.id),
+            ...(await repository.listJoinedGames('ongoing', undefined, session.id)),
+            ...(await repository.listJoinedGames('finished', undefined, session.id)),
           ],
         });
       }
@@ -213,10 +239,10 @@ export function createSunsetServer(
           return sendJson(res, 400, { error: 'Body must contain only resolution: draw or cancel.' });
         }
         return sendJson(res, 200, {
-          session: repository.closeClubSession(
+          session: (await repository.closeClubSession(
             Number(sessionCloseMatch[1]),
             resolution,
-          ),
+          )),
         });
       }
       const sessionPairingModeMatch = url.pathname.match(/^\/api\/sessions\/(\d+)\/pairing-mode$/);
@@ -234,17 +260,17 @@ export function createSunsetServer(
           });
         }
         return sendJson(res, 200, {
-          session: repository.updateClubSessionPairingMode(
+          session: (await repository.updateClubSessionPairingMode(
             Number(sessionPairingModeMatch[1]),
             pairingMode,
-          ),
+          )),
         });
       }
       const sessionMatch = url.pathname.match(/^\/api\/sessions\/(\d+)$/);
       if (sessionMatch) {
         if (req.method === 'DELETE') {
           return sendJson(res, 200, {
-            session: repository.softDeleteClubSession(Number(sessionMatch[1])),
+            session: (await repository.softDeleteClubSession(Number(sessionMatch[1]))),
           });
         }
         if (req.method !== 'PATCH') return sendJson(res, 405, { error: 'Method not allowed.' });
@@ -257,10 +283,10 @@ export function createSunsetServer(
           return sendJson(res, 400, { error: 'Body must contain only a string name.' });
         }
         return sendJson(res, 200, {
-          session: repository.updateClubSessionName(
+          session: (await repository.updateClubSessionName(
             Number(sessionMatch[1]),
             (body as { name: string }).name,
-          ),
+          )),
         });
       }
       if (url.pathname === '/api/games') {
@@ -271,13 +297,13 @@ export function createSunsetServer(
         const eventId = rawEventId === null ? undefined : Number(rawEventId);
         if (req.method === 'GET') {
           return sendJson(res, 200, {
-            games: repository.listJoinedGames('ongoing', undefined, eventId),
-            recentGames: repository.listJoinedGames('finished', 20, eventId),
+            games: (await repository.listJoinedGames('ongoing', undefined, eventId)),
+            recentGames: (await repository.listJoinedGames('finished', 20, eventId)),
           });
         }
         if (req.method === 'POST') {
           return sendJson(res, 201, {
-            game: repository.createEmptyGame(() => new Date().toISOString(), eventId),
+            game: (await repository.createEmptyGame(() => new Date().toISOString(), eventId)),
           });
         }
         return sendJson(res, 405, { error: 'Method not allowed.' });
@@ -294,10 +320,10 @@ export function createSunsetServer(
         }
         try {
           return sendJson(res, 200, {
-            leaderboard: repository.listLeaderboard(
+            leaderboard: (await repository.listLeaderboard(
               rawLimit === null ? 100 : Number(rawLimit),
               rawEventId === null ? undefined : Number(rawEventId),
-            ),
+            )),
           });
         } catch (error) {
           if (error instanceof z.ZodError) {
@@ -322,8 +348,8 @@ export function createSunsetServer(
           try {
             return sendJson(res, 200, {
               players: rawGameId === null
-                ? repository.listLeaderboard(200)
-                : repository.listSeatOptions(Number(rawGameId)),
+                ? (await repository.listLeaderboard(200))
+                : (await repository.listSeatOptions(Number(rawGameId))),
             });
           } catch (error) {
             if (error instanceof DomainError) {
@@ -355,7 +381,7 @@ export function createSunsetServer(
         }
         try {
           return sendJson(res, 201, {
-            player: repository.createPlayer((body as { name: string }).name),
+            player: (await repository.createPlayer((body as { name: string }).name)),
           });
         } catch (error) {
           if (error instanceof DomainError) {
@@ -390,11 +416,11 @@ export function createSunsetServer(
         });
         try {
           return sendJson(res, 200, {
-            game: repository.moveWaitingPlayer(
+            game: (await repository.moveWaitingPlayer(
               Number(playerMoveMatch[1]),
               parsed.data.destinationGameId,
               parsed.data.overrideStarted,
-            ),
+            )),
           });
         } catch (error) {
           if (error instanceof DomainError) {
@@ -415,7 +441,7 @@ export function createSunsetServer(
         }
         try {
           return sendJson(res, 200, {
-            player: repository.getPlayerByScanningIdentifier(scanningIdentifier),
+            player: (await repository.getPlayerByScanningIdentifier(scanningIdentifier)),
           });
         } catch (error) {
           if (error instanceof DomainError) {
@@ -453,9 +479,9 @@ export function createSunsetServer(
         }
         const playerId = Number(playerScanningIdentifierMatch[1]);
         try {
-          const existing = (() => {
+          const existing = await (async () => {
             try {
-              return repository.getPlayerByScanningIdentifier(record.scanningIdentifier as string);
+              return (await repository.getPlayerByScanningIdentifier(record.scanningIdentifier as string));
             } catch (error) {
               if (error instanceof NotFoundError) return null;
               throw error;
@@ -468,11 +494,11 @@ export function createSunsetServer(
               existingPlayer: existing,
             });
           }
-          return sendJson(res, 200, repository.assignPlayerScanningIdentifier(
+          return sendJson(res, 200, (await repository.assignPlayerScanningIdentifier(
             playerId,
             record.scanningIdentifier,
             record.transfer === true,
-          ));
+          )));
         } catch (error) {
           if (error instanceof DomainError) {
             return sendJson(res, error.code === 'not_found' ? 404
@@ -493,10 +519,10 @@ export function createSunsetServer(
         }
         try {
           return sendJson(res, 200, {
-            profile: repository.getPlayerProfile(
+            profile: (await repository.getPlayerProfile(
               Number(profileMatch[1]),
               rawLimit === null ? 10 : Number(rawLimit),
-            ),
+            )),
           });
         } catch (error) {
           if (error instanceof DomainError) {
@@ -531,16 +557,16 @@ export function createSunsetServer(
               return sendJson(res, 400, { error: 'Body must contain only a string name.' });
             }
             return sendJson(res, 200, {
-              player: repository.updatePlayerName(
+              player: (await repository.updatePlayerName(
                 Number(playerMatch[1]),
                 (body as { name: string }).name,
-              ),
+              )),
             });
           }
           return sendJson(res, 200, {
             player: req.method === 'DELETE'
-              ? repository.deletePlayer(Number(playerMatch[1]))
-              : repository.getPlayer(Number(playerMatch[1])),
+              ? (await repository.deletePlayer(Number(playerMatch[1])))
+              : (await repository.getPlayer(Number(playerMatch[1]))),
           });
         } catch (error) {
           if (error instanceof DomainError) {
@@ -572,11 +598,11 @@ export function createSunsetServer(
         }
         try {
           const gameId = Number(resultMatch[1]);
-          repository.finalizeGame(
+          (await repository.finalizeGame(
             gameId,
             (body as { result: '1-0' | '0-1' | '1/2-1/2' }).result,
-          );
-          const game = repository.listJoinedGames('finished').find(
+          ));
+          const game = (await repository.listJoinedGames('finished')).find(
             (candidate) => candidate.id === gameId,
           );
           if (!game) throw new Error('Completed game could not be reloaded.');
@@ -611,9 +637,9 @@ export function createSunsetServer(
           start = parsed.data.start;
         }
         const id = Number(startMatch[1]);
-        repository.updateGameResource(id, { start });
+        (await repository.updateGameResource(id, { start }));
         return sendJson(res, 200, {
-          game: repository.listJoinedGames().find((game) => game.id === id),
+          game: (await repository.listJoinedGames()).find((game) => game.id === id),
         });
       }
       const switchMatch = url.pathname.match(/^\/api\/games\/(\d+)\/switch-sides$/);
@@ -632,8 +658,8 @@ export function createSunsetServer(
         if (!parsed.success) return sendJson(res, 400, { error: 'Body may contain only boolean overrideStarted.' });
         const id = Number(switchMatch[1]);
         try {
-          repository.updateGameResource(id, { swapSides: true, overrideStarted: parsed.data.overrideStarted });
-          const game = repository.listJoinedGames().find((candidate) => candidate.id === id);
+          (await repository.updateGameResource(id, { swapSides: true, overrideStarted: parsed.data.overrideStarted }));
+          const game = (await repository.listJoinedGames()).find((candidate) => candidate.id === id);
           if (!game) throw new Error('Switched game could not be reloaded.');
           return sendJson(res, 200, { game });
         } catch (error) {
@@ -665,14 +691,14 @@ export function createSunsetServer(
           error: 'Body must contain playerId as an integer between 1000 and 2000 or null, and optionally boolean overrideStarted.',
         });
         try {
-          repository.updateGameSeat(
+          (await repository.updateGameSeat(
               Number(seatMatch[1]),
               seatMatch[2] as 'black' | 'white',
               parsed.data.playerId,
               parsed.data.overrideStarted,
-            );
+            ));
           return sendJson(res, 200, {
-            game: repository.listJoinedGames().find((game) => game.id === Number(seatMatch[1])),
+            game: (await repository.listJoinedGames()).find((game) => game.id === Number(seatMatch[1])),
           });
         } catch (error) {
           if (error instanceof DomainError) {
@@ -686,7 +712,7 @@ export function createSunsetServer(
       const gameMatch = url.pathname.match(/^\/api\/games\/(\d+)$/);
       if (gameMatch) {
         if (req.method === 'GET') {
-          return sendJson(res, 200, { game: repository.getGameDetails(Number(gameMatch[1])) });
+          return sendJson(res, 200, { game: (await repository.getGameDetails(Number(gameMatch[1]))) });
         }
         if (req.method !== 'DELETE') return sendJson(res, 405, { error: 'Method not allowed.' });
         let reason: string | undefined;
@@ -715,7 +741,7 @@ export function createSunsetServer(
         }
         try {
           return sendJson(res, 200, {
-            game: repository.cancelGame(Number(gameMatch[1]), reason, undefined, overrideStarted, unfinishedOnly),
+            game: (await repository.cancelGame(Number(gameMatch[1]), reason, undefined, overrideStarted, unfinishedOnly)),
           });
         } catch (error) {
           if (error instanceof DomainError) {
@@ -730,7 +756,7 @@ export function createSunsetServer(
       if (checkoutMatch) {
         if (req.method !== 'DELETE') return sendJson(res, 405, { error: 'Method not allowed.' });
         return sendJson(res, 200, {
-          checkIn: repository.checkOutPlayer(Number(checkoutMatch[1]), Number(checkoutMatch[2])),
+          checkIn: (await repository.checkOutPlayer(Number(checkoutMatch[1]), Number(checkoutMatch[2]))),
         });
       }
       const sessionCheckInMatch = url.pathname.match(/^\/api\/sessions\/(\d+)\/check-ins$/);
@@ -756,10 +782,10 @@ export function createSunsetServer(
           return sendJson(res, 400, { error: 'playerId must be an integer and name must be a string.' });
         }
         try {
-          return sendJson(res, 200, repository.checkInPlayer({
+          return sendJson(res, 200, (await repository.checkInPlayer({
             id: playerId as number,
             name,
-          }, undefined, undefined, sessionCheckInMatch ? Number(sessionCheckInMatch[1]) : undefined));
+          }, undefined, undefined, sessionCheckInMatch ? Number(sessionCheckInMatch[1]) : undefined)));
         } catch (error) {
           if (error instanceof DomainError) {
             return sendJson(res, error.code === 'conflict' ? 409 : 400, {

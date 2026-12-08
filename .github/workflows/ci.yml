@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sunset_test
+          POSTGRES_PASSWORD: synthetic-ci-only
+          POSTGRES_DB: sunset_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --cpus=1 --memory=1536m
+          --health-cmd "pg_isready -U sunset_test -d sunset_test"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # HTTP integration tests need built assets and write dist; keep these sequential.
+      - run: npm run build
+      - run: npm run typecheck:tests
+      - run: npm test -- --maxWorkers=2 --testTimeout=30000
+        env:
+          TEST_DATABASE_URL: postgresql://sunset_test:synthetic-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sunset_test
+      - run: npm run lint
+      - run: npm audit --omit=dev --audit-level=high

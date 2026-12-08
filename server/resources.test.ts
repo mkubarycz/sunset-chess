@@ -1,7 +1,5 @@
 // @vitest-environment node
-import { mkdirSync, rmSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   ApplicationContractSchema,
@@ -16,144 +14,64 @@ import {
   sunsetChessContract,
   type ResourceKind,
 } from './data-contract/index.js';
-import { openDatabase } from './database.js';
 import { ChessRepository } from './repository.js';
 import { ResourceService } from './resources.js';
 
-const testDirectory = resolve(process.cwd(), '.test-data');
-const files: string[] = [];
+import { testDatabase } from './testDatabase.js';
 
-function fixture() {
-  mkdirSync(testDirectory, { recursive: true });
-  const path = resolve(testDirectory, `resources-${crypto.randomUUID()}.sqlite`);
-  files.push(path);
-  const db = openDatabase(path);
+async function fixture() {
+  const { db, path } = await testDatabase();
   const repository = new ChessRepository(db, () => 0);
   return { db, repository, resources: new ResourceService(repository), path };
 }
 
-it.each([13, 14])('upgrades populated v%i attendance and recovers late manual players without changing frozen cohorts', (version) => {
-  const { db, repository, path } = fixture();
-  repository.upsertPlayer(1000, 'Alice');
-  repository.upsertPlayer(1001, 'Bob');
-  const session = repository.createClubSession('Migration attendance');
-  const frozen = repository.listPairingCohorts(session.id);
-  repository.upsertPlayer(1002, 'Late arrival');
-  const game = repository.createGame(1001, 1002, session.id);
-  const players = repository.listPlayers();
-  const games = repository.listGames();
-  const ratingEvents = repository.listRatingEvents();
-  db.exec(`
-    DELETE FROM CheckInResource;
-    DELETE FROM PairingCohortResource WHERE playerId = 1002;
-    ${version === 13 ? 'ALTER TABLE CheckInResource DROP COLUMN checkedOutAt;' : ''}
-    DELETE FROM schema_migrations WHERE version > ${version};
-  `);
-  if (version === 14) {
-    db.prepare(`
-      INSERT INTO CheckInResource(eventId, playerId, checkedInAt, gameId, placement, side)
-      VALUES (?, ?, ?, ?, 'paired', ?)
-    `).run(session.id, 1001, game.createdAt, game.id, 'black');
-    db.prepare(`
-      INSERT INTO CheckInResource(eventId, playerId, checkedInAt, gameId, placement, side)
-      VALUES (?, ?, ?, ?, 'paired', ?)
-    `).run(session.id, 1002, game.createdAt, game.id, 'white');
-  }
-  db.close();
-  const migrated = openDatabase(path);
-  try {
-    const next = new ChessRepository(migrated);
-    expect(next.listPlayers()).toEqual(players);
-    expect(next.listGames()).toEqual(games);
-    expect(next.listRatingEvents()).toEqual(ratingEvents);
-    expect(next.listCheckIns(session.id)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ playerId: 1001, gameId: game.id, checkedOutAt: null }),
-      expect.objectContaining({ playerId: 1002, gameId: game.id, checkedOutAt: null }),
-    ]));
-    expect(next.listPairingCohorts(session.id).filter(({ playerId }) => playerId !== 1002))
-      .toEqual(frozen);
-    expect(next.listPairingCohorts(session.id)).toContainEqual({
-      eventId: session.id, playerId: 1002, cohort: 'A', snapshotRating: 700,
-    });
-    next.upsertPlayer(1003, 'Next arrival');
-    next.checkInPlayer({ id: 1003, name: 'Next arrival' }, () => 0, undefined, session.id);
-    next.finalizeGame(game.id, '1/2-1/2');
-    expect(next.listJoinedGames()).toEqual([
-      expect.objectContaining({
-        blackPlayerId: expect.any(Number), whitePlayerId: expect.any(Number),
-      }),
-    ]);
-    expect([next.listJoinedGames()[0].blackPlayerId, next.listJoinedGames()[0].whitePlayerId].sort())
-      .toEqual([1002, 1003]);
-    expect(migrated.prepare('PRAGMA integrity_check').get()).toEqual({ integrity_check: 'ok' });
-    expect(migrated.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-  } finally {
-    migrated.close();
-  }
-});
 
-it.each([true, false])('recovers completed manual-game participants as checked out (active session: %s)', (active) => {
-  const { db, repository, path } = fixture();
-  repository.upsertPlayer(1000, 'Alice');
-  repository.upsertPlayer(1001, 'Bob');
-  const session = repository.createClubSession('Historical manual game');
-  const game = repository.createGame(1000, 1001, session.id);
-  repository.finalizeGame(game.id, '1/2-1/2');
-  if (!active) repository.closeClubSession(session.id, 'cancel');
-  const players = repository.listPlayers();
-  const games = repository.listGames();
-  const ledger = repository.listRatingEvents();
-  const cohorts = repository.listPairingCohorts(session.id);
-  db.exec('DELETE FROM CheckInResource; DELETE FROM schema_migrations WHERE version = 15;');
-  db.close();
-  const migrated = openDatabase(path);
-  try {
-    const next = new ChessRepository(migrated);
-    const resources = new ResourceService(next);
-    expect(next.listPlayers()).toEqual(players);
-    expect(next.listGames()).toEqual(games);
-    expect(next.listRatingEvents()).toEqual(ledger);
-    expect(next.listPairingCohorts(session.id)).toEqual(cohorts);
-    expect(next.listLeaderboard(100, session.id)).toEqual([
-      expect.objectContaining({ id: 1000, sessionGamesPlayed: 1, sessionDraws: 1, checkInStatus: 'checked-out' }),
-      expect.objectContaining({ id: 1001, sessionGamesPlayed: 1, sessionDraws: 1, checkInStatus: 'checked-out' }),
-    ]);
-    for (const attendance of next.listCheckIns(session.id)) {
-      expect(attendance).toMatchObject({
-        checkedOutAt: expect.any(String), gameId: null, placement: null, side: null,
-      });
-      expect(resources.get('check-in', String(attendance.id))).toMatchObject({
-        status: { attendance: 'checked-out', placement: 'checked-out' },
-      });
-    }
-    expect(migrated.prepare('PRAGMA integrity_check').get()).toEqual({ integrity_check: 'ok' });
-    expect(migrated.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-  } finally {
-    migrated.close();
-  }
-  const reopened = openDatabase(path);
-  expect(new ChessRepository(reopened).listCheckIns(session.id)).toHaveLength(2);
-  reopened.close();
-});
 
-afterEach(() => {
-  for (const file of files.splice(0)) rmSync(file, { force: true });
-});
+
+
+
 
 describe('Sunset Chess application contract', () => {
-  it('advertises and applies empty-session soft deletion without exposing retained cohorts', () => {
-    const { db, resources } = fixture();
-    resources.create('player', { id: 1000, name: 'Alice' });
-    const session = resources.create('club-session', { name: 'Unused session' }).resource;
+  it.each(['player', 'check-in', 'pairing-cohort'] as const)(
+    'enriches only the limited ordered %s rows after relationship filtering', async (kind) => {
+      const { repository, resources } = await fixture();
+      for (let id = 1000; id < 1003; id++) await repository.upsertPlayer(id, `Player ${id}`);
+      const firstSession = await repository.createClubSession('First synthetic session');
+      for (let id = 1000; id < 1003; id++) {
+        await repository.checkInPlayer({ id, name: `Player ${id}` }, undefined, undefined, firstSession.id);
+      }
+      await repository.closeClubSession(firstSession.id, 'cancel');
+      const secondSession = await repository.createClubSession('Second synthetic session');
+      for (let id = 1000; id < 1003; id++) {
+        await repository.checkInPlayer({ id, name: `Player ${id}` }, undefined, undefined, secondSession.id);
+      }
+      const eventId = kind === 'check-in' ? firstSession.id : secondSession.id;
+      const query = kind === 'player' ? {} : { eventId };
+      const expected = await resources.query(kind, { ...query, limit: 3 });
+      expect(expected).toHaveLength(3);
+      const enrichment = kind === 'player' ? vi.spyOn(repository, 'listRatingEvents')
+        : kind === 'check-in' ? vi.spyOn(repository, 'getPlayer')
+          : vi.spyOn(repository, 'getClubSession');
+      const limited = await resources.query(kind, { ...query, limit: 1 });
+      expect(limited).toEqual(expected.slice(0, 1));
+      expect(enrichment).toHaveBeenCalledTimes(1);
+      if (kind !== 'player') expect(limited[0].relationships.session).toBe(String(eventId));
+    },
+  );
+
+  it('advertises and applies empty-session soft deletion without exposing retained cohorts', async () => {
+    const { db, resources } = (await fixture());
+    (await resources.create('player', { id: 1000, name: 'Alice' }));
+    const session = (await resources.create('club-session', { name: 'Unused session' })).resource;
     expect(sunsetChessContract.resources['club-session'].capabilities.delete).toBe(true);
-    const deleted = resources.delete('club-session', session.metadata.id);
+    const deleted = (await resources.delete('club-session', session.metadata.id));
     expect(ResourceEnvelopeSchema.parse(deleted)).toEqual(deleted);
     expect(deleted.status).toMatchObject({ lifecycle: 'deleted', deletedAt: expect.any(String) });
-    expect(resources.query('club-session')).toEqual([]);
-    expect(resources.query('pairing-cohort')).toEqual([]);
-    expect(() => resources.get('club-session', session.metadata.id)).toThrow('was not found');
-    expect(() => resources.get('pairing-cohort', `${session.metadata.id}:1000`)).toThrow('was not found');
-    db.close();
+    expect((await resources.query('club-session'))).toEqual([]);
+    expect((await resources.query('pairing-cohort'))).toEqual([]);
+    await expect((async () => (await resources.get('club-session', session.metadata.id)))()).rejects.toThrow('was not found');
+    await expect((async () => (await resources.get('pairing-cohort', `${session.metadata.id}:1000`)))()).rejects.toThrow('was not found');
+    (await db.close());
   });
 
   it('is self-describing and declares every common-envelope resource concern', () => {
@@ -230,14 +148,14 @@ describe('Sunset Chess application contract', () => {
     })).toThrow();
   });
 
-  it('keeps every supported runtime operation conformant with its advertised schema', () => {
+  it('keeps every supported runtime operation conformant with its advertised schema', async () => {
     type OperationCase = {
       kind: ResourceKind;
       operation: 'create' | 'update';
       schema: z.ZodType;
       valid: Record<string, unknown>;
       invalid: Record<string, unknown>;
-      setup?: (resources: ResourceService) => string;
+      setup?: (resources: ResourceService) => Promise<string>;
     };
     const cases: OperationCase[] = [
       {
@@ -253,8 +171,8 @@ describe('Sunset Chess application contract', () => {
         schema: PlayerUpdateInputSchema,
         valid: { name: 'Alicia' },
         invalid: { name: 'Alicia', unsupported: true },
-        setup: (resources) =>
-          resources.create('player', { id: 1000, name: 'Alice' }).resource.metadata.id,
+        setup: async (resources) =>
+          (await resources.create('player', { id: 1000, name: 'Alice' })).resource.metadata.id,
       },
       {
         kind: 'club-session',
@@ -269,8 +187,8 @@ describe('Sunset Chess application contract', () => {
         schema: ClubSessionUpdateInputSchema,
         valid: { name: 'Renamed Club', pairingMode: 'club-session-pairing-1' },
         invalid: { name: 'Renamed Club', unsupported: true },
-        setup: (resources) =>
-          resources.create('club-session', { name: 'Friday Club' }).resource.metadata.id,
+        setup: async (resources) =>
+          (await resources.create('club-session', { name: 'Friday Club' })).resource.metadata.id,
       },
       {
         kind: 'check-in',
@@ -292,9 +210,9 @@ describe('Sunset Chess application contract', () => {
         schema: GameUpdateInputSchema,
         valid: { blackPlayerId: 1000 },
         invalid: { blackPlayerId: 1000, unsupported: true },
-        setup: (resources) => {
-          resources.create('player', { id: 1000, name: 'Alice' });
-          return resources.create('game', {}).resource.metadata.id;
+        setup: async (resources) => {
+          (await resources.create('player', { id: 1000, name: 'Alice' }));
+          return (await resources.create('game', {})).resource.metadata.id;
         },
       },
     ];
@@ -312,15 +230,17 @@ describe('Sunset Chess application contract', () => {
       expect(operationCase.schema.safeParse(operationCase.invalid).success).toBe(false);
       expect(advertisedSchema.safeParse(operationCase.invalid).success).toBe(false);
 
-      const { db, resources } = fixture();
-      const id = operationCase.setup?.(resources);
-      expect(() => operationCase.operation === 'create'
-        ? resources.create(operationCase.kind, operationCase.valid)
-        : resources.update(operationCase.kind, id as string, operationCase.valid)).not.toThrow();
-      expect(() => operationCase.operation === 'create'
-        ? resources.create(operationCase.kind, operationCase.invalid)
-        : resources.update(operationCase.kind, id as string, operationCase.invalid)).toThrow();
-      db.close();
+      const { db, resources } = (await fixture());
+      const id = await operationCase.setup?.(resources);
+      if (operationCase.operation === 'create') {
+        await resources.create(operationCase.kind, operationCase.valid);
+      } else {
+        await resources.update(operationCase.kind, id as string, operationCase.valid);
+      }
+      await expect((async () => operationCase.operation === 'create'
+        ? (await resources.create(operationCase.kind, operationCase.invalid))
+        : (await resources.update(operationCase.kind, id as string, operationCase.invalid)))()).rejects.toThrow();
+      (await db.close());
     }
 
     for (const resource of Object.values(sunsetChessContract.resources)) {
@@ -329,15 +249,15 @@ describe('Sunset Chess application contract', () => {
     }
   });
 
-  it('physically migrates to first-class resource tables at the latest schema', () => {
-    const { db } = fixture();
-    expect(db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get())
-      .toEqual({ version: 15 });
-    const tables = (db.prepare(`
-      SELECT name FROM sqlite_master
-      WHERE type = 'table' AND name LIKE '%Resource'
-      ORDER BY name
-    `).all() as Array<{ name: string }>).map(({ name }) => name);
+  it('initializes first-class PostgreSQL resource tables at the latest schema', async () => {
+    const { db } = (await fixture());
+    expect((await db.query('SELECT MAX(version) AS version FROM postgres_migrations', [])).rows[0])
+      .toEqual({ version: 1 });
+    const tables = ((await db.query(`
+      SELECT tablename AS name FROM pg_tables
+      WHERE schemaname = current_schema() AND tablename LIKE '%Resource'
+      ORDER BY tablename
+    `, [])).rows as Array<{ name: string }>).map(({ name }) => name);
     expect(tables).toEqual([
       'CheckInResource',
       'ClubSessionResource',
@@ -346,91 +266,31 @@ describe('Sunset Chess application contract', () => {
       'PlayerResource',
       'RatingEventResource',
     ]);
-    expect(db.prepare(`
-      SELECT name FROM sqlite_master
-      WHERE type = 'table' AND name IN (
+    expect((await db.query(`
+      SELECT tablename AS name FROM pg_tables
+      WHERE schemaname = current_schema() AND tablename IN (
         'Player', 'ChessGame', 'PlayerRatingEvent',
         'ClubEvent', 'ClubEventPlayer', 'ClubEventPairingCohort'
       )
-    `).all()).toEqual([]);
-    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-    db.close();
+    `, [])).rows).toEqual([]);
+    expect((await db.query(`SELECT conname FROM pg_constraint
+      WHERE connamespace = current_schema()::regnamespace AND NOT convalidated`)).rows).toEqual([]);
+    (await db.close());
   });
 
-  it('upgrades a populated v9-shaped database without changing domain data', () => {
-    const { db, repository, path } = fixture();
-    repository.upsertPlayer(1000, 'Alice');
-    repository.upsertPlayer(1001, 'Bob');
-    const session = repository.createClubSession('Migration Night', () => '2026-10-02T18:00:00.000Z');
-    const placement = repository.checkInPlayer(
-      { id: 1000, name: 'Alice' },
-      () => 0,
-      () => '2026-10-02T18:05:00.000Z',
-    );
-    db.exec(`
-      ALTER TABLE PlayerResource RENAME TO Player;
-      ALTER TABLE GameResource RENAME TO ChessGame;
-      ALTER TABLE RatingEventResource RENAME TO PlayerRatingEvent;
-      ALTER TABLE ClubSessionResource RENAME TO ClubEvent;
-      ALTER TABLE PairingCohortResource RENAME TO ClubEventPairingCohort;
-      DROP INDEX ClubSessionResource_one_active;
-      CREATE UNIQUE INDEX ClubEvent_one_active_session ON ClubEvent(active) WHERE active = 1;
-      DROP INDEX GameResource_session_status;
-      CREATE INDEX ChessGame_event_status
-      ON ChessGame(eventId, result, cancelledAt, tableNumber);
-      DROP INDEX PairingCohortResource_lookup;
-      CREATE INDEX ClubEventPairingCohort_lookup
-      ON ClubEventPairingCohort(eventId, cohort, snapshotRating DESC, playerId);
-      CREATE TABLE ClubEventPlayer (
-        eventId INTEGER NOT NULL REFERENCES ClubEvent(id) ON DELETE RESTRICT,
-        playerId INTEGER NOT NULL REFERENCES Player(id) ON DELETE RESTRICT,
-        checkedInAt TEXT NOT NULL,
-        PRIMARY KEY (eventId, playerId)
-      ) STRICT, WITHOUT ROWID;
-      INSERT INTO ClubEventPlayer(eventId, playerId, checkedInAt)
-      SELECT eventId, playerId, checkedInAt FROM CheckInResource WHERE eventId IS NOT NULL;
-      DROP TABLE CheckInResource;
-      DELETE FROM schema_migrations WHERE version IN (10, 14, 15);
-    `);
-    db.close();
 
-    const migrated = openDatabase(path);
-    const migratedRepository = new ChessRepository(migrated);
-    expect(migratedRepository.getPlayer(1000)).toEqual({
-      id: 1000, name: 'Alice', rating: 700, scanningIdentifier: null,
-    });
-    expect(migratedRepository.getClubSession(session.id)).toMatchObject({
-      id: session.id,
-      name: 'Migration Night',
-      playerCount: 1,
-    });
-    expect(migratedRepository.getGame(placement.game.id)).toMatchObject({
-      id: placement.game.id,
-      eventId: session.id,
-      blackPlayerId: 1000,
-    });
-    expect(migratedRepository.listCheckIns(session.id, 1000)).toEqual([
-      expect.objectContaining({
-        eventId: session.id,
-        playerId: 1000,
-        checkedInAt: '2026-10-02T18:05:00.000Z',
-      }),
-    ]);
-    expect(migrated.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-    migrated.close();
-  });
 
-  it('conforms generic CRUD/query and atomically records check-in placement effects', () => {
-    const { db, resources } = fixture();
-    const alice = resources.create('player', { id: 1000, name: 'Alice' }).resource;
+  it('conforms generic CRUD/query and atomically records check-in placement effects', async () => {
+    const { db, resources } = (await fixture());
+    const alice = (await resources.create('player', { id: 1000, name: 'Alice' })).resource;
     expect(ResourceEnvelopeSchema.parse(alice)).toMatchObject({
       kind: 'player',
       metadata: { id: '1000' },
       spec: { name: 'Alice' },
       status: { rating: 700 },
     });
-    const session = resources.create('club-session', { name: 'Friday Club' }).resource;
-    const checkedIn = resources.create('check-in', { playerId: 1001, name: 'Bob' });
+    const session = (await resources.create('club-session', { name: 'Friday Club' })).resource;
+    const checkedIn = (await resources.create('check-in', { playerId: 1001, name: 'Bob' }));
     expect(ResourceEnvelopeSchema.parse(checkedIn.resource)).toMatchObject({
       kind: 'check-in',
       spec: { playerId: 1001, name: 'Bob' },
@@ -443,57 +303,57 @@ describe('Sunset Chess application contract', () => {
       },
     });
     expect(checkedIn.effects?.map(({ kind }) => kind).sort()).toEqual(['game', 'player']);
-    expect(resources.query('check-in', { eventId: Number(session.metadata.id) })).toHaveLength(1);
-    expect(resources.query('pairing-cohort', { playerId: 1001 })).toHaveLength(1);
-    expect(db.prepare(`
+    expect((await resources.query('check-in', { eventId: Number(session.metadata.id) }))).toHaveLength(1);
+    expect((await resources.query('pairing-cohort', { playerId: 1001 }))).toHaveLength(1);
+    expect((await db.query(`
       SELECT
-        (SELECT COUNT(*) FROM CheckInResource WHERE playerId = 1001) AS checkIns,
-        (SELECT COUNT(*) FROM PairingCohortResource WHERE playerId = 1001) AS cohorts,
-        (SELECT COUNT(*) FROM GameResource
-          WHERE blackPlayerId = 1001 OR whitePlayerId = 1001) AS games
-    `).get()).toEqual({ checkIns: 1, cohorts: 1, games: 1 });
-    db.close();
+        (SELECT COUNT(*) FROM "CheckInResource" WHERE "playerId" = 1001) AS "checkIns",
+        (SELECT COUNT(*) FROM "PairingCohortResource" WHERE "playerId" = 1001) AS cohorts,
+        (SELECT COUNT(*) FROM "GameResource"
+          WHERE "blackPlayerId" = 1001 OR "whitePlayerId" = 1001) AS games
+    `, [])).rows[0]).toEqual({ checkIns: 1, cohorts: 1, games: 1 });
+    (await db.close());
   });
 
-  it('rolls back an earlier generic seat update when a later seat is invalid', () => {
-    const { db, resources } = fixture();
-    resources.create('player', { id: 1000, name: 'Alice' });
-    const game = resources.create('game', {}).resource;
-    expect(() => resources.update('game', game.metadata.id, {
+  it('rolls back an earlier generic seat update when a later seat is invalid', async () => {
+    const { db, resources } = (await fixture());
+    (await resources.create('player', { id: 1000, name: 'Alice' }));
+    const game = (await resources.create('game', {})).resource;
+    await expect((async () => (await resources.update('game', game.metadata.id, {
       blackPlayerId: 1000,
       whitePlayerId: 1000,
-    })).toThrow('A player cannot occupy both seats.');
-    expect(resources.get('game', game.metadata.id)).toMatchObject({
+    })))()).rejects.toThrow('A player cannot occupy both seats.');
+    expect((await resources.get('game', game.metadata.id))).toMatchObject({
       relationships: { blackPlayer: null, whitePlayer: null },
       status: { lifecycle: 'waiting', result: null },
     });
-    expect(db.prepare(`
-      SELECT blackPlayerId, whitePlayerId FROM GameResource WHERE id = ?
-    `).get(Number(game.metadata.id))).toEqual({
+    expect((await db.query(`
+      SELECT "blackPlayerId", "whitePlayerId" FROM "GameResource" WHERE id = $1
+    `, [Number(game.metadata.id)])).rows[0]).toEqual({
       blackPlayerId: null,
       whitePlayerId: null,
     });
-    db.close();
+    (await db.close());
   });
 
-  it('commits seats, result, and rating effects in one generic update', () => {
-    const { db, resources } = fixture();
-    resources.create('player', { id: 1000, name: 'Alice' });
-    resources.create('player', { id: 1001, name: 'Bob' });
-    const game = resources.create('game', {}).resource;
-    const updated = resources.update('game', game.metadata.id, {
+  it('commits seats, result, and rating effects in one generic update', async () => {
+    const { db, resources } = (await fixture());
+    (await resources.create('player', { id: 1000, name: 'Alice' }));
+    (await resources.create('player', { id: 1001, name: 'Bob' }));
+    const game = (await resources.create('game', {})).resource;
+    const updated = (await resources.update('game', game.metadata.id, {
       blackPlayerId: 1000,
       whitePlayerId: 1001,
       result: '1-0',
-    });
+    }));
     expect(updated).toMatchObject({
       relationships: { blackPlayer: '1000', whitePlayer: '1001' },
       status: { lifecycle: 'finished', result: '1-0' },
     });
-    expect(db.prepare(`
-      SELECT COUNT(*) AS count FROM RatingEventResource
-      WHERE gameId = ? AND reason = 'game'
-    `).get(Number(game.metadata.id))).toEqual({ count: 2 });
-    db.close();
+    expect((await db.query(`
+      SELECT COUNT(*) AS count FROM "RatingEventResource"
+      WHERE "gameId" = $1 AND reason = 'game'
+    `, [Number(game.metadata.id)])).rows[0]).toEqual({ count: 2 });
+    (await db.close());
   });
 });

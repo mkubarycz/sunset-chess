@@ -1,13 +1,11 @@
 // @vitest-environment node
-import { mkdirSync, rmSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { AddressInfo } from 'node:net';
 import { request as httpRequest } from 'node:http';
 import { posix, win32 } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { afterEach, describe, expect, it } from 'vitest';
-import { openDatabase } from './database.js';
+import { describe, expect, it } from 'vitest';
+import { testDatabase } from './testDatabase.js';
 import { NotFoundError } from './errors.js';
 import {
   allowedHostAuthority,
@@ -16,9 +14,6 @@ import {
   isContainedPath,
 } from './httpServer.js';
 import { ChessRepository } from './repository.js';
-
-const testDirectory = resolve(process.cwd(), '.test-data');
-const files: string[] = [];
 
 function postChunks(
   port: number,
@@ -51,15 +46,8 @@ function postChunks(
   });
 }
 
-afterEach(() => {
-  for (const file of files.splice(0)) rmSync(file, { force: true });
-});
-
 async function fixture() {
-  mkdirSync(testDirectory, { recursive: true });
-  const path = resolve(testDirectory, `mcp-${crypto.randomUUID()}.sqlite`);
-  files.push(path);
-  const db = openDatabase(path);
+  const { db } = await testDatabase();
   const repository = new ChessRepository(db);
   const server = createSunsetServer(repository, db);
   await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
@@ -74,20 +62,57 @@ async function fixture() {
     close: async () => {
       await client.close();
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
-      db.close();
+      (await db.close());
     },
   };
 }
 
 describe('Sunset Chess HTTP and MCP', () => {
-  it('scopes attendance and enforces checkout through HTTP, MCP, and generic resources', async () => {
+  it('bounds MCP collection inputs before resource validation and remains responsive', async () => {
     const app = await fixture();
     try {
+      const boundary = await app.client.callTool({
+        name: 'player-list',
+        arguments: Object.fromEntries(Array.from({ length: 256 }, (_, index) => [`field${index}`, null])),
+      });
+      expect(boundary.isError).not.toBe(true);
+      const overBoundary = await app.client.callTool({
+        name: 'player-list',
+        arguments: Object.fromEntries(Array.from({ length: 257 }, (_, index) => [`field${index}`, null])),
+      });
+      expect(overBoundary.isError).toBe(true);
+      const oversized = await app.client.callTool({
+        name: 'resource-create',
+        arguments: { kind: 'player', spec: { unexpected: Array.from({ length: 257 }, () => null) } },
+      });
+      expect(oversized.isError).toBe(true);
+      expect(oversized.content).toEqual([
+        expect.objectContaining({ type: 'text', text: expect.stringMatching(/maximum of 256 elements/) }),
+      ]);
+      expect(await app.repository.listPlayers()).toEqual([]);
+      const valid = await app.client.callTool({ name: 'player-list', arguments: {} });
+      expect(valid.isError).not.toBe(true);
+      expect(valid.structuredContent).toEqual({ players: [] });
+      const tooManyBytes = await fetch(`http://127.0.0.1:${app.port}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ padding: 'x'.repeat(64 * 1024) }),
+      });
+      expect(tooManyBytes.status).toBe(400);
+      expect(await tooManyBytes.json()).toEqual({ error: 'Request body is too large.' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('scopes attendance and enforces checkout through HTTP, MCP, and generic resources', async () => {
+    const app = await (await fixture());
+    try {
       const base = `http://127.0.0.1:${app.port}`;
-      app.repository.upsertPlayer(1000, 'Alice');
-      app.repository.upsertPlayer(1001, 'Bob');
-      for (let id = 1002; id < 1016; id++) app.repository.upsertPlayer(id, `Player ${id}`);
-      const session = app.repository.createClubSession('Attendance');
+      (await app.repository.upsertPlayer(1000, 'Alice'));
+      (await app.repository.upsertPlayer(1001, 'Bob'));
+      for (let id = 1002; id < 1016; id++) (await app.repository.upsertPlayer(id, `Player ${id}`));
+      const session = (await app.repository.createClubSession('Attendance'));
       const endpoint = `${base}/api/sessions/${session.id}/check-ins`;
       const post = (playerId: number, name: string) => fetch(endpoint, {
         method: 'POST', headers: { 'content-type': 'application/json' },
@@ -101,13 +126,13 @@ describe('Sunset Chess HTTP and MCP', () => {
       expect(second.status).toBe(200);
       const released = await fetch(`${endpoint}/1000`, { method: 'DELETE' });
       expect(released.status).toBe(200);
-      expect(app.repository.listLeaderboard(100, session.id).map(({ id }) => id)).toEqual([1001]);
+      expect((await app.repository.listLeaderboard(100, session.id)).map(({ id }) => id)).toEqual([1001]);
       expect((await post(1000, 'Alice')).status).toBe(200);
-      app.repository.updateGameResource(firstBody.game.id, { start: true });
+      (await app.repository.updateGameResource(firstBody.game.id, { start: true }));
       const blocked = await fetch(`${endpoint}/1000`, { method: 'DELETE' });
       expect(blocked.status).toBe(409);
       expect(await blocked.json()).toMatchObject({ error: expect.stringMatching(/Finish or cancel Table/) });
-      app.repository.finalizeGame(firstBody.game.id, '1/2-1/2');
+      (await app.repository.finalizeGame(firstBody.game.id, '1/2-1/2'));
       const available = await fetch(`${base}/api/resources/check-in/${firstBody.checkIn.id}`);
       expect(await available.json()).toMatchObject({ resource: { status: {
         attendance: 'checked-in', placement: 'available',
@@ -117,7 +142,7 @@ describe('Sunset Chess HTTP and MCP', () => {
       expect(await checkedOut.json()).toMatchObject({ checkIn: {
         playerId: 1000, eventId: session.id, checkedOutAt: expect.any(String),
       } });
-      const empty = app.repository.createEmptyGame(undefined, session.id);
+      const empty = (await app.repository.createEmptyGame(undefined, session.id));
       const rejectedSeat = await fetch(`${base}/api/games/${empty.id}/seats/black`, {
         method: 'PATCH', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ playerId: 1000 }),
@@ -143,11 +168,11 @@ describe('Sunset Chess HTTP and MCP', () => {
         arguments: { kind: 'check-in', spec: { playerId: 1000, name: 'Alice', eventId: session.id } },
       });
       expect(reactivated.isError).not.toBe(true);
-      expect(app.repository.listCheckIns(session.id, 1000)).toEqual([
+      expect((await app.repository.listCheckIns(session.id, 1000))).toEqual([
         expect.objectContaining({ id: firstBody.checkIn.id, checkedOutAt: null }),
       ]);
-      app.repository.closeClubSession(session.id, 'cancel');
-      app.repository.createClubSession('Next session');
+      (await app.repository.closeClubSession(session.id, 'cancel'));
+      (await app.repository.createClubSession('Next session'));
       expect((await post(1000, 'Alice')).status).toBe(409);
     } finally {
       await app.close();
@@ -155,17 +180,17 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('serves full individual game details and opponent-aware rating history over HTTP', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     try {
       const base = `http://127.0.0.1:${app.port}`;
-      app.repository.upsertPlayer(1000, 'Alice');
-      app.repository.upsertPlayer(1001, 'Bob');
-      const game = app.repository.createGame(1000, 1001);
+      (await app.repository.upsertPlayer(1000, 'Alice'));
+      (await app.repository.upsertPlayer(1001, 'Bob'));
+      const game = (await app.repository.createGame(1000, 1001));
       const endpoint = `${base}/api/games/${game.id}`;
       const ongoing = await fetch(endpoint);
       expect(ongoing.status).toBe(200);
-      expect(await ongoing.json()).toEqual({ game: app.repository.getGameDetails(game.id) });
-      app.repository.finalizeGame(game.id, '1-0', () => '2027-01-02T12:00:00.000Z');
+      expect(await ongoing.json()).toEqual({ game: (await app.repository.getGameDetails(game.id)) });
+      (await app.repository.finalizeGame(game.id, '1-0', () => '2027-01-02T12:00:00.000Z'));
       const completed = await fetch(endpoint);
       expect(completed.status).toBe(200);
       expect(await completed.json()).toMatchObject({ game: {
@@ -178,7 +203,7 @@ describe('Sunset Chess HTTP and MCP', () => {
         { reason: 'baseline', opponentName: null, outcome: null, opponentRatingBefore: null, opponentDelta: null },
         { reason: 'game', gameId: game.id, opponentName: 'Bob', outcome: 'loss', opponentRatingBefore: 700, opponentDelta: 16 },
       ] } });
-      app.repository.cancelGame(game.id, 'Incorrect result');
+      (await app.repository.cancelGame(game.id, 'Incorrect result'));
       const cancelled = await fetch(endpoint);
       expect(cancelled.status).toBe(200);
       expect(await cancelled.json()).toMatchObject({ game: {
@@ -193,10 +218,10 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('soft-deletes empty sessions over HTTP and rejects stale or populated deletion requests', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     try {
       const base = `http://127.0.0.1:${app.port}`;
-      const session = app.repository.createClubSession('Empty active session');
+      const session = (await app.repository.createClubSession('Empty active session'));
       const endpoint = `${base}/api/sessions/${session.id}`;
       const removed = await fetch(endpoint, { method: 'DELETE' });
       expect(removed.status).toBe(200);
@@ -206,14 +231,14 @@ describe('Sunset Chess HTTP and MCP', () => {
       expect(await (await fetch(`${base}/api/sessions`)).json()).toEqual({ sessions: [] });
       expect((await fetch(`${endpoint}/games`)).status).toBe(404);
       expect((await fetch(endpoint, { method: 'DELETE' })).status).toBe(404);
-      expect(app.db.prepare('SELECT COUNT(*) AS count FROM ClubSessionResource WHERE id = ?').get(session.id))
+      expect((await app.db.query('SELECT COUNT(*) AS count FROM "ClubSessionResource" WHERE id = $1', [session.id])).rows[0])
         .toEqual({ count: 1 });
-      const populated = app.repository.createClubSession('Now has a game');
-      app.repository.createEmptyGame(undefined, populated.id);
+      const populated = (await app.repository.createClubSession('Now has a game'));
+      (await app.repository.createEmptyGame(undefined, populated.id));
       const rejected = await fetch(`${base}/api/sessions/${populated.id}`, { method: 'DELETE' });
       expect(rejected.status).toBe(409);
       expect(await rejected.json()).toMatchObject({ error: expect.stringContaining('zero check-ins and zero games') });
-      expect(app.repository.getClubSession(populated.id).active).toBe(true);
+      expect((await app.repository.getClubSession(populated.id)).active).toBe(true);
       expect((await fetch(`${base}/api/sessions/999999`, { method: 'DELETE' })).status).toBe(404);
     } finally {
       await app.close();
@@ -221,9 +246,9 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('supports soft deletion through the generic MCP resource contract', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     try {
-      const session = app.repository.createClubSession('Unused MCP session');
+      const session = (await app.repository.createClubSession('Unused MCP session'));
       const deleted = await app.client.callTool({
         name: 'resource-delete', arguments: { kind: 'club-session', id: String(session.id) },
       });
@@ -231,27 +256,27 @@ describe('Sunset Chess HTTP and MCP', () => {
       expect(deleted.structuredContent).toMatchObject({
         resource: { status: { lifecycle: 'deleted', deletedAt: expect.any(String) } },
       });
-      expect(app.repository.listClubSessions()).toEqual([]);
+      expect((await app.repository.listClubSessions())).toEqual([]);
     } finally {
       await app.close();
     }
   });
 
   it('returns complete session history beyond the recent-game limit without mixing sessions', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     try {
-      app.repository.upsertPlayer(1000, 'Alice');
-      app.repository.upsertPlayer(1001, 'Bob');
-      const session = app.repository.createClubSession('Past session');
+      (await app.repository.upsertPlayer(1000, 'Alice'));
+      (await app.repository.upsertPlayer(1001, 'Bob'));
+      const session = (await app.repository.createClubSession('Past session'));
       const ids: number[] = [];
       for (let i = 0; i < 25; i += 1) {
-        const game = app.repository.createGame(1000, 1001, session.id);
-        app.repository.finalizeGame(game.id, '1/2-1/2');
+        const game = (await app.repository.createGame(1000, 1001, session.id));
+        (await app.repository.finalizeGame(game.id, '1/2-1/2'));
         ids.push(game.id);
       }
-      app.repository.closeClubSession(session.id, 'cancel');
-      const active = app.repository.createClubSession('Current session');
-      app.repository.createGame(1000, 1001, active.id);
+      (await app.repository.closeClubSession(session.id, 'cancel'));
+      const active = (await app.repository.createClubSession('Current session'));
+      (await app.repository.createGame(1000, 1001, active.id));
       const base = `http://127.0.0.1:${app.port}`;
       const endpoint = `${base}/api/sessions/${session.id}/games`;
       const response = await fetch(endpoint);
@@ -262,21 +287,21 @@ describe('Sunset Chess HTTP and MCP', () => {
       expect(body.games.every((game) => game.eventId === session.id)).toBe(true);
       expect((await fetch(endpoint, { method: 'POST' })).status).toBe(405);
       expect((await fetch(`${base}/api/sessions/999999/games`)).status).toBe(404);
-      expect(app.repository.getClubSession(active.id).active).toBe(true);
+      expect((await app.repository.getClubSession(active.id)).active).toBe(true);
     } finally {
       await app.close();
     }
   });
 
   it('requires and supports Started consent in the existing waiting-player move workflow', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     try {
-      for (let id = 1000; id < 1004; id += 1) app.repository.upsertPlayer(id, `Player ${id}`);
-      const source = app.repository.createGame(1000, 1001, null);
-      const target = app.repository.createGame(1002, 1003, null);
+      for (let id = 1000; id < 1004; id += 1) (await app.repository.upsertPlayer(id, `Player ${id}`));
+      const source = (await app.repository.createGame(1000, 1001, null));
+      const target = (await app.repository.createGame(1002, 1003, null));
       for (const game of [source, target]) {
-        app.repository.updateGameResource(game.id, { start: true });
-        app.repository.updateGameSeat(game.id, 'white', null, true);
+        (await app.repository.updateGameResource(game.id, { start: true }));
+        (await app.repository.updateGameSeat(game.id, 'white', null, true));
       }
       const url = `http://127.0.0.1:${app.port}/api/players/1000/move`;
       const denied = await fetch(url, {
@@ -289,11 +314,11 @@ describe('Sunset Chess HTTP and MCP', () => {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ destinationGameId: target.id, overrideStarted: true }),
       })).status).toBe(200);
-      expect(() => app.repository.getGame(source.id)).toThrow(NotFoundError);
-      expect(app.repository.getGame(target.id)).toMatchObject({
+      await expect((async () => (await app.repository.getGame(source.id)))()).rejects.toThrow(NotFoundError);
+      expect((await app.repository.getGame(target.id))).toMatchObject({
         blackPlayerId: 1002, whitePlayerId: 1000, startedAt: expect.any(String),
       });
-      expect(app.repository.listCheckIns(undefined, 1000)).toEqual([
+      expect((await app.repository.listCheckIns(undefined, 1000))).toEqual([
         expect.objectContaining({ gameId: target.id, placement: 'paired', side: 'white' }),
       ]);
     } finally {
@@ -302,22 +327,22 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('sets Playing back to Paired through HTTP, MCP and generic resources without resetting results', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     try {
       const base = `http://127.0.0.1:${app.port}`;
-      app.repository.upsertPlayer(1000, 'Alice');
-      app.repository.upsertPlayer(1001, 'Bob');
-      const game = app.repository.createGame(1000, 1001, null);
+      (await app.repository.upsertPlayer(1000, 'Alice'));
+      (await app.repository.upsertPlayer(1001, 'Bob'));
+      const game = (await app.repository.createGame(1000, 1001, null));
       const url = `${base}/api/games/${game.id}/start`;
       const post = (body: unknown) => fetch(url, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
       });
       expect((await fetch(url, { method: 'POST' })).status).toBe(200);
-      const started = app.repository.getGame(game.id);
+      const started = (await app.repository.getGame(game.id));
       for (const body of [{ start: 'false' }, {}, { start: false, result: '1-0' }]) {
         expect((await post(body)).status).toBe(400);
       }
-      expect(app.repository.getGame(game.id)).toEqual(started);
+      expect((await app.repository.getGame(game.id))).toEqual(started);
       const paired = await post({ start: false });
       expect(paired.status).toBe(200);
       expect(await paired.json()).toMatchObject({ game: {
@@ -327,67 +352,67 @@ describe('Sunset Chess HTTP and MCP', () => {
       expect((await app.client.callTool({
         name: 'game-start', arguments: { id: game.id, start: false },
       })).isError).not.toBe(true);
-      expect(app.repository.getGame(game.id).startedAt).toBeNull();
+      expect((await app.repository.getGame(game.id)).startedAt).toBeNull();
       expect((await post({ start: true })).status).toBe(200);
       expect((await fetch(`${base}/api/resources/game/${game.id}`, {
         method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ start: false }),
       })).status).toBe(200);
-      expect(app.repository.getGame(game.id).startedAt).toBeNull();
-      app.repository.finalizeGame(game.id, '1-0');
-      const completed = app.repository.getGame(game.id);
+      expect((await app.repository.getGame(game.id)).startedAt).toBeNull();
+      (await app.repository.finalizeGame(game.id, '1-0'));
+      const completed = (await app.repository.getGame(game.id));
       expect((await post({ start: false })).status).toBe(409);
       expect((await app.client.callTool({
         name: 'game-start', arguments: { id: game.id, start: false },
       })).isError).toBe(true);
-      expect(app.repository.getGame(game.id)).toEqual(completed);
+      expect((await app.repository.getGame(game.id))).toEqual(completed);
     } finally {
       await app.close();
     }
   });
 
   it('immediately cancels unfinished tables but never silently cancels a newly recorded result', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     try {
       const base = `http://127.0.0.1:${app.port}`;
-      app.repository.upsertPlayer(1000, 'Alice');
-      app.repository.upsertPlayer(1001, 'Bob');
+      (await app.repository.upsertPlayer(1000, 'Alice'));
+      (await app.repository.upsertPlayer(1001, 'Bob'));
       const cancel = (id: number, body: unknown) => fetch(`${base}/api/games/${id}`, {
         method: 'DELETE', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
       });
       for (const started of [false, true]) {
-        const game = app.repository.createGame(1000, 1001, null);
-        if (started) app.repository.updateGameResource(game.id, { start: true });
+        const game = (await app.repository.createGame(1000, 1001, null));
+        if (started) (await app.repository.updateGameResource(game.id, { start: true }));
         expect((await cancel(game.id, { unfinishedOnly: 'true', overrideStarted: true })).status).toBe(400);
         expect((await cancel(game.id, { unfinishedOnly: true, overrideStarted: true })).status).toBe(200);
-        expect(() => app.repository.getGame(game.id)).toThrow(NotFoundError);
-        expect(app.repository.getPlayer(1000).rating).toBe(700);
-        expect(app.repository.getPlayerProfile(1000).ratingHistory).toHaveLength(1);
+        await expect((async () => (await app.repository.getGame(game.id)))()).rejects.toThrow(NotFoundError);
+        expect((await app.repository.getPlayer(1000)).rating).toBe(700);
+        expect((await app.repository.getPlayerProfile(1000)).ratingHistory).toHaveLength(1);
       }
-      const empty = app.repository.createEmptyGame(undefined, null);
+      const empty = (await app.repository.createEmptyGame(undefined, null));
       expect((await cancel(empty.id, { unfinishedOnly: true, overrideStarted: true })).status).toBe(200);
-      const game = app.repository.createGame(1000, 1001, null);
-      app.repository.finalizeGame(game.id, '1-0');
-      const finished = app.repository.getGame(game.id);
-      const history = app.repository.getPlayerProfile(1000).ratingHistory;
+      const game = (await app.repository.createGame(1000, 1001, null));
+      (await app.repository.finalizeGame(game.id, '1-0'));
+      const finished = (await app.repository.getGame(game.id));
+      const history = (await app.repository.getPlayerProfile(1000)).ratingHistory;
       const response = await cancel(game.id, { unfinishedOnly: true, overrideStarted: true });
       expect(response.status).toBe(409);
       expect(await response.json()).toMatchObject({ error: expect.stringContaining('result has been recorded') });
-      expect(app.repository.getGame(game.id)).toEqual(finished);
-      expect(app.repository.getPlayerProfile(1000).ratingHistory).toEqual(history);
+      expect((await app.repository.getGame(game.id))).toEqual(finished);
+      expect((await app.repository.getPlayerProfile(1000)).ratingHistory).toEqual(history);
       expect((await cancel(game.id, {})).status).toBe(200);
-      expect(app.repository.getGame(game.id).cancelledAt).not.toBeNull();
+      expect((await app.repository.getGame(game.id)).cancelledAt).not.toBeNull();
     } finally {
       await app.close();
     }
   });
 
   it('switches colors atomically over HTTP and generic resources with Started consent', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     try {
       const base = `http://127.0.0.1:${app.port}`;
-      app.repository.upsertPlayer(1000, 'Black player');
-      app.repository.upsertPlayer(1001, 'White player');
-      const game = app.repository.createGame(1000, 1001, null);
+      (await app.repository.upsertPlayer(1000, 'Black player'));
+      (await app.repository.upsertPlayer(1001, 'White player'));
+      const game = (await app.repository.createGame(1000, 1001, null));
       const url = `${base}/api/games/${game.id}/switch-sides`;
       const post = (body: unknown) => fetch(url, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
@@ -400,17 +425,17 @@ describe('Sunset Chess HTTP and MCP', () => {
       for (const body of [{ overrideStarted: 'true' }, { playerId: 1000 }, null, []]) {
         expect((await post(body)).status).toBe(400);
       }
-      expect(app.repository.getGame(game.id)).toEqual(game);
+      expect((await app.repository.getGame(game.id))).toEqual(game);
       const response = await post({});
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ game: {
         id: game.id, blackPlayer: { id: 1001 }, whitePlayer: { id: 1000 },
       } });
-      const started = app.repository.updateGameResource(game.id, { start: true });
+      const started = (await app.repository.updateGameResource(game.id, { start: true }));
       const denied = await post({});
       expect(denied.status).toBe(409);
       expect(await denied.json()).toMatchObject({ requiresStartedOverride: true });
-      expect(app.repository.getGame(game.id)).toEqual(started);
+      expect((await app.repository.getGame(game.id))).toEqual(started);
       const allowed = await post({ overrideStarted: true });
       expect(allowed.status).toBe(200);
       expect(await allowed.json()).toMatchObject({ game: {
@@ -423,7 +448,7 @@ describe('Sunset Chess HTTP and MCP', () => {
       expect((await patch({ swapSides: true })).status).toBe(409);
       expect((await patch({ swapSides: true, overrideStarted: true, blackPlayerId: 1000 })).status).toBe(400);
       expect((await patch({ swapSides: true, overrideStarted: true })).status).toBe(200);
-      expect(app.repository.getGame(game.id)).toMatchObject({ blackPlayerId: 1001, whitePlayerId: 1000 });
+      expect((await app.repository.getGame(game.id))).toMatchObject({ blackPlayerId: 1001, whitePlayerId: 1000 });
       expect((await app.client.callTool({
         name: 'resource-update', arguments: { kind: 'game', id: String(game.id), spec: { swapSides: true } },
       })).isError).toBe(true);
@@ -431,20 +456,20 @@ describe('Sunset Chess HTTP and MCP', () => {
         name: 'resource-update',
         arguments: { kind: 'game', id: String(game.id), spec: { swapSides: true, overrideStarted: true } },
       })).isError).not.toBe(true);
-      expect(app.repository.getGame(game.id)).toMatchObject({ blackPlayerId: 1000, whitePlayerId: 1001 });
+      expect((await app.repository.getGame(game.id))).toMatchObject({ blackPlayerId: 1000, whitePlayerId: 1001 });
     } finally {
       await app.close();
     }
   });
 
   it('checks in full-roster seat selections and enforces Started consent over HTTP, MCP, and generic resources', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     try {
       const base = `http://127.0.0.1:${app.port}`;
-      for (let id = 1000; id < 1005; id += 1) app.repository.upsertPlayer(id, `Player ${id}`);
-      const session = app.repository.createClubSession('Manual pairing');
-      const source = app.repository.createGame(1000, 1001, session.id);
-      const target = app.repository.createEmptyGame(undefined, session.id);
+      for (let id = 1000; id < 1005; id += 1) (await app.repository.upsertPlayer(id, `Player ${id}`));
+      const session = (await app.repository.createClubSession('Manual pairing'));
+      const source = (await app.repository.createGame(1000, 1001, session.id));
+      const target = (await app.repository.createEmptyGame(undefined, session.id));
       const seat = (id: number, side: string, playerId: number | null, overrideStarted?: unknown) =>
         fetch(`${base}/api/games/${id}/seats/${side}`, {
           method: 'PATCH', headers: { 'content-type': 'application/json' },
@@ -455,7 +480,7 @@ describe('Sunset Chess HTTP and MCP', () => {
       expect(options.players).toContainEqual(expect.objectContaining({ id: 1004, checkedIn: false }));
       expect((await fetch(`${base}/api/games/${target.id}/start`, { method: 'POST' })).status).toBe(409);
       expect((await seat(target.id, 'black', 1002)).status).toBe(200);
-      expect(app.repository.listCheckIns(session.id, 1002)).toEqual([
+      expect((await app.repository.listCheckIns(session.id, 1002))).toEqual([
         expect.objectContaining({ gameId: target.id, placement: 'waiting', side: 'black' }),
       ]);
       const started = await fetch(`${base}/api/games/${source.id}/start`, { method: 'POST' });
@@ -466,8 +491,8 @@ describe('Sunset Chess HTTP and MCP', () => {
       expect(await denied.json()).toMatchObject({ requiresStartedOverride: true, error: expect.stringContaining('already started') });
       expect((await seat(target.id, 'white', 1000, 'true')).status).toBe(400);
       expect((await seat(target.id, 'white', 1000, true)).status).toBe(200);
-      expect(app.repository.getGame(source.id)).toMatchObject({ blackPlayerId: null, whitePlayerId: 1001 });
-      expect(app.repository.listCheckIns(session.id, 1000)).toEqual([
+      expect((await app.repository.getGame(source.id))).toMatchObject({ blackPlayerId: null, whitePlayerId: 1001 });
+      expect((await app.repository.listCheckIns(session.id, 1000))).toEqual([
         expect.objectContaining({ gameId: target.id, side: 'white', placement: 'paired' }),
       ]);
       expect((await app.client.callTool({ name: 'game-start', arguments: { id: target.id } })).isError).not.toBe(true);
@@ -491,7 +516,7 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('discovers one contract and exposes conforming generic resources over HTTP and MCP', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     const base = `http://127.0.0.1:${app.port}`;
     const contract = await (await fetch(`${base}/api/contract`)).json() as {
       application: { version: string };
@@ -502,7 +527,7 @@ describe('Sunset Chess HTTP and MCP', () => {
         };
       }>;
     };
-    expect(contract.application.version).toBe('1.4.0');
+    expect(contract.application.version).toBe('1.0.0');
     expect(contract.resources).toHaveProperty('check-in');
     expect(Object.keys(contract.resources.game.schemas.createInput?.properties ?? {}).sort())
       .toEqual(['blackPlayerId', 'eventId', 'whitePlayerId']);
@@ -568,7 +593,7 @@ describe('Sunset Chess HTTP and MCP', () => {
 
     const discovered = await app.client.callTool({ name: 'contract-discover', arguments: {} });
     expect(discovered.structuredContent).toMatchObject({
-      application: { version: '1.4.0' },
+      application: { version: '1.0.0' },
       resources: { player: expect.any(Object) },
     });
     const queried = await app.client.callTool({
@@ -582,7 +607,7 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('rolls back a generic multi-field game update when the second seat duplicates the first', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     const base = `http://127.0.0.1:${app.port}`;
     await fetch(`${base}/api/resources/player`, {
       method: 'POST',
@@ -665,8 +690,12 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('serves health, joined games API, static navigation, and JSON API errors', async () => {
-    const app = await fixture();
-    expect((await fetch(`http://127.0.0.1:${app.port}/health`)).status).toBe(200);
+    const app = await (await fixture());
+    const health = await fetch(`http://127.0.0.1:${app.port}/health`);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({
+      ok: true, version: '1.0.0', revision: process.env.SOURCE_REVISION ?? 'development',
+    });
     expect((await fetch(`http://127.0.0.1:${app.port}/`, {
       headers: { accept: 'text/html' },
     })).headers.get('content-type')).toContain('text/html');
@@ -699,7 +728,7 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('creates, renames, and scopes club sessions over HTTP', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     const base = `http://127.0.0.1:${app.port}`;
     expect(await (await fetch(`${base}/api/sessions`)).json()).toEqual({ sessions: [] });
 
@@ -743,11 +772,11 @@ describe('Sunset Chess HTTP and MCP', () => {
     const emptyTable = await (await fetch(`${base}/api/games?eventId=${created.session.id}`, {
       method: 'POST',
     })).json() as { game: { id: number } };
-    app.repository.upsertPlayer(1001, 'Bob');
-    app.repository.upsertPlayer(1002, 'Black King');
-    app.db.prepare(`
-      INSERT INTO CheckInResource(eventId, playerId, checkedInAt) VALUES (?, ?, ?)
-    `).run(created.session.id, 1001, '2026-10-02T12:00:00.000Z');
+    (await app.repository.upsertPlayer(1001, 'Bob'));
+    (await app.repository.upsertPlayer(1002, 'Black King'));
+    (await app.db.query(`
+      INSERT INTO "CheckInResource"("eventId", "playerId", "checkedInAt") VALUES ($1, $2, $3)
+     RETURNING id`, [created.session.id, 1001, '2026-10-02T12:00:00.000Z']));
     const seated = await fetch(`${base}/api/games/${emptyTable.game.id}/seats/white`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -771,7 +800,7 @@ describe('Sunset Chess HTTP and MCP', () => {
         id: checkedIn.game.id,
       },
     });
-    expect(app.repository.getGame(emptyTable.game.id)).toMatchObject({ blackPlayerId: null, whitePlayerId: null });
+    expect((await app.repository.getGame(emptyTable.game.id))).toMatchObject({ blackPlayerId: null, whitePlayerId: null });
     expect((await fetch(`${base}/api/games?eventId=bad`)).status).toBe(400);
     const closed = await fetch(`${base}/api/sessions/${created.session.id}/close`, {
       method: 'POST',
@@ -788,7 +817,7 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('validates HTTP check-ins and returns the exact matchmaking result shape', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     const endpoint = `http://127.0.0.1:${app.port}/api/check-ins`;
     expect((await fetch(endpoint, { method: 'GET' })).status).toBe(405);
     expect((await fetch(endpoint, { method: 'POST', body: '{}' })).status).toBe(400);
@@ -843,7 +872,7 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('creates authoritative players before compact QR display and resolves them by id', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     const endpoint = `http://127.0.0.1:${app.port}/api/players`;
     expect(await (await fetch(endpoint)).json()).toEqual({ players: [] });
     expect((await fetch(endpoint, {
@@ -885,7 +914,7 @@ describe('Sunset Chess HTTP and MCP', () => {
     expect((await fetch(`${endpoint}/${created.player.id}`)).status).toBe(404);
 
     const checkedIn = await app.repository.createPlayer('Busy');
-    app.repository.checkInPlayer(checkedIn);
+    (await app.repository.checkInPlayer(checkedIn));
     const refused = await fetch(`${endpoint}/${checkedIn.id}`, { method: 'DELETE' });
     expect(refused.status).toBe(409);
     expect(await refused.json()).toMatchObject({ code: 'conflict' });
@@ -894,7 +923,7 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('preserves a multibyte player name split across raw request chunks', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     const name = 'Zoë ♟️';
     const encoded = Buffer.from(JSON.stringify({ playerId: 1000, name }), 'utf8');
     const symbol = Buffer.from('♟', 'utf8');
@@ -910,16 +939,16 @@ describe('Sunset Chess HTTP and MCP', () => {
       status: 'waiting',
       game: { tableNumber: 1 },
     });
-    expect(app.repository.getPlayer(1000)).toEqual({
+    expect((await app.repository.getPlayer(1000))).toEqual({
       id: 1000, name, rating: 700, scanningIdentifier: null,
     });
     await app.close();
   });
 
   it('resolves and transfers scanning identifiers without changing player IDs', async () => {
-    const app = await fixture();
-    app.repository.upsertPlayer(1000, 'Alice');
-    app.repository.upsertPlayer(1001, 'Bob');
+    const app = await (await fixture());
+    (await app.repository.upsertPlayer(1000, 'Alice'));
+    (await app.repository.upsertPlayer(1001, 'Bob'));
 
     const resolveCode = (identifier: string) => fetch(
       `http://127.0.0.1:${app.port}/api/players/resolve?scanningIdentifier=${
@@ -966,7 +995,7 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('exposes exact tools and supports the complete player/game lifecycle', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     const tools = await app.client.listTools();
     expect(tools.tools.map((tool) => tool.name).sort()).toEqual([
       'club-session-close', 'club-session-create', 'club-session-list', 'club-session-name-update',
@@ -1000,12 +1029,17 @@ describe('Sunset Chess HTTP and MCP', () => {
       'game-result-set': { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     });
     const byName = Object.fromEntries(tools.tools.map((tool) => [tool.name, tool]));
+    const playerCreateProperties = byName['player-create'].inputSchema.properties;
+    const gameCreateProperties = byName['game-create'].inputSchema.properties;
+    if (!playerCreateProperties || !gameCreateProperties) {
+      throw new Error('Creation tools must advertise input schema properties.');
+    }
     expect(byName['player-create'].description).toContain('natural-language request');
-    expect(Object.keys(byName['player-create'].inputSchema.properties)).toEqual(['name']);
+    expect(Object.keys(playerCreateProperties)).toEqual(['name']);
     expect(byName['player-upsert'].description).toContain('known ID');
     expect(byName['player-check-in'].description).toContain('oldest waiting game');
     expect(byName['game-create'].description).toContain('automatically assigns');
-    expect(Object.keys(byName['game-create'].inputSchema.properties).sort())
+    expect(Object.keys(gameCreateProperties).sort())
       .toEqual(['blackPlayerId', 'whitePlayerId']);
     const aliceResult = await app.client.callTool({ name: 'player-create', arguments: { name: 'Alice' } });
     const alice = (aliceResult.structuredContent as { player: { id: number; name: string } }).player;
@@ -1086,10 +1120,10 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('finalizes through HTTP and MCP with canonical immutable results', async () => {
-    const app = await fixture();
-    app.repository.upsertPlayer(1000, 'Alice');
-    app.repository.upsertPlayer(1001, 'Bob');
-    const game = app.repository.createGame(1000, 1001);
+    const app = await (await fixture());
+    (await app.repository.upsertPlayer(1000, 'Alice'));
+    (await app.repository.upsertPlayer(1001, 'Bob'));
+    const game = (await app.repository.createGame(1000, 1001));
     const response = await fetch(`http://127.0.0.1:${app.port}/api/games/${game.id}/result`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -1106,8 +1140,8 @@ describe('Sunset Chess HTTP and MCP', () => {
         whiteRatingDelta: 0,
       },
     });
-    expect(app.repository.getPlayer(1000).rating).toBe(700);
-    expect(app.repository.getPlayer(1001).rating).toBe(700);
+    expect((await app.repository.getPlayer(1000)).rating).toBe(700);
+    expect((await app.repository.getPlayer(1001)).rating).toBe(700);
     const repeated = await fetch(`http://127.0.0.1:${app.port}/api/games/${game.id}/result`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -1127,23 +1161,23 @@ describe('Sunset Chess HTTP and MCP', () => {
       body: JSON.stringify({ result: '1-0' }),
     })).status).toBe(409);
 
-    const next = app.repository.createGame(1000, 1001);
+    const next = (await app.repository.createGame(1000, 1001));
     const mcp = await app.client.callTool({
       name: 'game-result-set',
       arguments: { id: next.id, result: '0-1' },
     });
     expect(mcp.structuredContent).toMatchObject({ game: { result: '0-1' } });
-    expect(app.repository.getPlayer(1000).rating).toBe(716);
-    expect(app.repository.getPlayer(1001).rating).toBe(684);
+    expect((await app.repository.getPlayer(1000)).rating).toBe(716);
+    expect((await app.repository.getPlayer(1001)).rating).toBe(684);
     await app.close();
   });
 
   it('updates active seats and deletes an unfinished game through HTTP', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     for (const [id, name] of [[1000, 'Alice'], [1001, 'Bob'], [1002, 'Carol']] as const) {
-      app.repository.upsertPlayer(id, name);
+      (await app.repository.upsertPlayer(id, name));
     }
-    const game = app.repository.createGame(1000, 1001);
+    const game = (await app.repository.createGame(1000, 1001));
     const seat = await fetch(`http://127.0.0.1:${app.port}/api/games/${game.id}/seats/black`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -1163,7 +1197,7 @@ describe('Sunset Chess HTTP and MCP', () => {
     });
     expect(cancelled.status).toBe(200);
     expect(await cancelled.json()).toMatchObject({ game: { id: game.id, result: null } });
-    expect(() => app.repository.getGame(game.id)).toThrow(NotFoundError);
+    await expect((async () => (await app.repository.getGame(game.id)))()).rejects.toThrow(NotFoundError);
     expect((await app.client.callTool({
       name: 'game-cancel', arguments: { id: game.id },
     })).isError).toBe(true);
@@ -1171,7 +1205,7 @@ describe('Sunset Chess HTTP and MCP', () => {
   });
 
   it('checks players in through MCP using the same idempotent domain service', async () => {
-    const app = await fixture();
+    const app = await (await fixture());
     const first = await app.client.callTool({
       name: 'player-check-in', arguments: { playerId: 1000, name: 'Alice' },
     });

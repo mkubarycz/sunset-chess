@@ -1,21 +1,50 @@
-name: sunset-chess-1-4
+name: sunset-chess-cloud-development
 
 services:
+  postgres:
+    image: postgres:16
+    container_name: sunset-chess-cloud-development-postgres
+    restart: unless-stopped
+    cpus: 1
+    mem_limit: 1g
+    environment:
+      POSTGRES_USER: sunset_dev
+      POSTGRES_DB: sunset_dev
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a random hexadecimal development password}
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - development-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sunset_dev -d sunset_dev"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   sunset-chess:
     build: .
-    image: sunset-chess:1.4
-    container_name: working-memory-sunset-chess-1-4
+    image: sunset-chess:cloud-development
+    container_name: sunset-chess-cloud-development-web
+    init: true
     restart: unless-stopped
-    labels:
-      com.kubarycz.working-memory.managed: "true"
-      com.kubarycz.working-memory.claim: sunset-chess-1-4
-      com.kubarycz.working-memory.title: "Sunset Chess 1.4"
+    cpus: 1
+    mem_limit: 512m
     ports:
-      - "127.0.0.1:4176:4175"
-    volumes:
-      - sunset-chess-data:/data
+      - "127.0.0.1:4180:4175"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 4175
+      DATABASE_URL: postgresql://sunset_dev:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/sunset_dev
+      SUNSET_CHESS_PUBLIC_ORIGIN: http://localhost:4180
+      ENTRA_TENANT_ID: ${ENTRA_TENANT_ID:?Set the development tenant}
+      ENTRA_CLIENT_ID: ${ENTRA_CLIENT_ID:?Set the development application registration}
+      ENTRA_CLIENT_SECRET: ${ENTRA_CLIENT_SECRET:?Set its client secret}
+      SUNSET_CHESS_SESSION_SECRET: ${SUNSET_CHESS_SESSION_SECRET:?Set a random 32-byte base64url key}
+      ENTRA_ALLOWED_USER_IDS: ${ENTRA_ALLOWED_USER_IDS:?Explicitly approve development user object IDs}
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 volumes:
-  sunset-chess-data:
-    name: working-memory-sunset-chess-1-4-data
-    external: true
+  development-postgres:
+    name: sunset-chess-cloud-development-postgres

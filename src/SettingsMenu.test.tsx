@@ -11,6 +11,7 @@ describe('SettingsMenu', () => {
       error="" />)
     const trigger = screen.getByRole('button', { name: 'Settings' })
     await userEvent.click(trigger)
+    expect(screen.getByText('Sunset Chess 1.0.0')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('checkbox', { name: /Show diagnostics/ }))
     expect(onDebugChange).toHaveBeenCalledWith(true)
     expect(screen.queryByRole('menuitem')).not.toBeInTheDocument()

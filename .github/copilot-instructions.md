@@ -1,5 +1,48 @@
 # Sunset Chess repository workflow
 
+## Cloud publication branch
+
+- [azure.json](../azure.json) identifies the separate Azure evaluation target.
+  Its PostgreSQL database and Entra registration are independent of local
+  development. [compose.yaml](../compose.yaml) is the isolated development
+  stack on ports 4180/55432, not the preserved SQLite deployment.
+- The running SQLite instances on ports 4176 and 4175, their images, and their
+  volumes are protected. Do not redeploy, stop, migrate, or mount them writable.
+  The guarded legacy online-backup helper is allowed only with explicit source
+  backup authorization; it cannot back up PostgreSQL.
+- For cloud backups use native PostgreSQL tooling with the confirmed target,
+  verify the snapshot through an isolated restore, and retain it outside live
+  storage/worktrees. See [README](../README.md#cloud-deployment-and-recovery).
+- Use the reviewed main-tag GitHub Actions workflow for normal Azure delivery.
+  `deploy:azure` is only for explicitly authorized manual recovery/debug work,
+  never a substitute for a failed release pipeline or a legacy deployment.
+- Local development uses a different Entra application audience and synthetic
+  data. Only explicitly approved delegated identities access APIs/MCP; do not
+  add a local-auth bypass or enable app-only principals without approval.
+- Start each new version from a clean checkpoint and one topic worktree, fetching
+  and rebasing latest `origin/main` before bumping the package version or editing
+  the app. Follow [review/release instructions](../docs/releases.md): required
+  `Validate` CI, Copilot review and resolved threads, PR merge, then an immutable
+  main release tag. The Commander owns publishing and protected `azure-release`
+  delivery; no second human approver or policy bypass is required for the owner.
+- An explicitly requested or confirmed-assignment private local development,
+  manual-testing, or investigation task may refresh Azure records into NEW isolated local storage using the
+  [guarded native refresh procedure](../docs/database-refresh.md).
+  Automated tests remain synthetic; CI never accesses cloud databases.
+
+## Learnings
+
+At intake, the Commander separates the user's message stream into discrete work
+items, preserving short verbatim technical excerpts while omitting secrets and
+unnecessary personal details. Create or reuse an appropriately scoped Working
+Memory feature/task and link its interactive worker chat; keep authored requests
+separate from handoff and delivery messages. Keep the Commander's main conversation for
+decisions, blockers, and brief delivery updates, with technical research and
+implementation discussion in the task chat. For example, domain options and
+teacher onboarding are separate features, not additions to the release-debugging
+thread; capture shared Commander-policy feedback for review instead of silently
+editing global or personal agent definitions.
+
 ## Start of each development session
 
 - Discover deployment targets from the current branch's deployment

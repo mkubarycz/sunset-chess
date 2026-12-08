@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from 'react'
 import {
   featuredFirst,
@@ -203,7 +204,7 @@ const SEAT_SCAN_ACKNOWLEDGEMENT_MS = 1_000
 const PLAYER_LOOKUP_REENTRY_RESET_MS = 250
 
 const stateCopy: Record<CameraState, { title: string; detail: string }> = {
-  initial: { title: 'Ready when you are', detail: 'Point your camera at a QR code. Frames stay on this device.' },
+  initial: { title: 'Camera off', detail: 'Start the camera when you need to scan a QR code. Frames stay on this device.' },
   requesting: { title: 'Waiting for camera permission', detail: 'Use your browser prompt to allow camera access.' },
   active: { title: 'Scanning for a QR code', detail: 'Hold the code steady inside the camera view.' },
   inactive: {
@@ -301,6 +302,7 @@ function classifyCameraError(error: unknown): CameraState {
 }
 
 interface AppProps {
+  headerActions?: ReactNode
   workerFactory?: () => Worker
   jsQrWorkerFactory?: () => Worker
   openCvWorkerFactory?: () => Worker
@@ -539,6 +541,7 @@ async function defaultMoveWaitingPlayer(
 }
 
 export default function App({
+  headerActions,
   workerFactory = createQrWorker,
   jsQrWorkerFactory = createJsQrWorker,
   openCvWorkerFactory = createOpenCvWorker,
@@ -3120,11 +3123,6 @@ export default function App({
   ])
 
   useEffect(() => {
-    const deferredStart = window.setTimeout(() => void startCamera(), 0)
-    return () => window.clearTimeout(deferredStart)
-  }, [startCamera])
-
-  useEffect(() => {
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(() => drawOverlay())
     if (previewRef.current) observer.observe(previewRef.current)
@@ -3702,6 +3700,7 @@ export default function App({
                 onDebugChange={(showDebugTools) => updatePreferences({ showDebugTools })}
                 error={settingsError}
               />
+              {headerActions}
             </div>
           </header>
 

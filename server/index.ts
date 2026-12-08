@@ -1,11 +1,14 @@
 import { openDatabase } from './database.js';
 import { createSunsetServer } from './httpServer.js';
 import { ChessRepository } from './repository.js';
+import { createEntraAuthentication, readEntraAuthConfig } from './auth.js';
 
-const port = Number(process.env.PORT ?? 4175);
+// Fail closed before opening the database or starting a listener, in every environment.
+const auth = createEntraAuthentication(readEntraAuthConfig());
+const port = Number(process.env.PORT ?? 4180);
 const host = process.env.HOST ?? '127.0.0.1';
-const db = openDatabase();
-const server = createSunsetServer(new ChessRepository(db), db);
+const db = await openDatabase();
+const server = createSunsetServer(new ChessRepository(db), db, undefined, { auth });
 
 server.listen(port, host, () => {
   console.log(`Sunset Chess listening at http://${host}:${port}`);
@@ -13,8 +16,10 @@ server.listen(port, host, () => {
 
 function shutdown(): void {
   server.close(() => {
-    db.close();
-    process.exit(0);
+    void db.close().then(() => process.exit(0), (error: unknown) => {
+      console.error('Database shutdown failed.', error);
+      process.exitCode = 1;
+    });
   });
 }
 

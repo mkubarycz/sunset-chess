@@ -1,6 +1,6 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { StrictMode } from 'react'
+import { StrictMode, type ReactElement } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App, {
   CAMERA_INACTIVITY_MS,
@@ -104,20 +104,29 @@ function setupCamera() {
     lineTo: vi.fn(),
     closePath: vi.fn(),
     stroke: vi.fn(),
-    getImageData: vi.fn((_x: number, _y: number, width: number, height: number) => ({
-      data: Uint8ClampedArray.from(
-        { length: width * height * 4 },
-        (_, index) => index % 4 === 3
-          ? 255
-          : (((Math.floor(index / 4) % width) * 17
-            + Math.floor(Math.floor(index / 4) / width) * 29) % 256),
-      ),
-      width,
-      height,
-    })),
+    getImageData: vi.fn((_x: number, _y: number, width: number, height: number) => {
+      const data = new Uint8ClampedArray(width * height * 4)
+      let index = 0
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const value = (x * 17 + y * 29) % 256
+          data[index++] = value
+          data[index++] = value
+          data[index++] = value
+          data[index++] = 255
+        }
+      }
+      return { data, width, height }
+    }),
   }
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as never)
   return { stream, track, getUserMedia, callbacks, context }
+}
+
+function renderWithCamera(ui: ReactElement) {
+  const view = render(ui)
+  fireEvent.click(screen.getByRole('button', { name: 'Start Camera' }))
+  return view
 }
 
 describe('scanner and player producer', () => {
@@ -382,10 +391,18 @@ describe('scanner and player producer', () => {
     })
   })
 
-  it('starts with ideal constraints and stops the worker and track on unmount', async () => {
+  it('keeps the camera off until requested, then starts with ideal constraints and cleans up', async () => {
     const camera = setupCamera()
     const worker = new FakeWorker()
     const view = render(<App workerFactory={() => worker as unknown as Worker} />)
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 0)) })
+    expect(screen.getByRole('status')).toHaveTextContent('Camera off')
+    expect(camera.getUserMedia).not.toHaveBeenCalled()
+    expect(worker.postMessage).not.toHaveBeenCalled()
+    await userEvent.click(screen.getByRole('tab', { name: 'Recent Games' }))
+    await userEvent.click(screen.getByRole('tab', { name: 'Leaderboard' }))
+    expect(camera.getUserMedia).not.toHaveBeenCalled()
+    await userEvent.click(screen.getByRole('button', { name: 'Start Camera' }))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
     const layer = screen.getByTestId('camera-interaction-layer')
     expect(layer).toHaveClass('is-hidden', 'fullscreen-camera-overlay')
@@ -413,7 +430,7 @@ describe('scanner and player producer', () => {
     const legacyKey = 'sunset-chess:retired-camera-settings'
     localStorage.setItem(legacyKey, '{obsolete')
     setupCamera()
-    const view = render(<App />)
+    const view = renderWithCamera(<App />)
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
     await userEvent.click(screen.getByRole('button', { name: 'Settings' }))
     expect(within(screen.getByRole('menu')).queryByRole('alert')).not.toBeInTheDocument()
@@ -425,7 +442,7 @@ describe('scanner and player producer', () => {
 
   it('forces the hidden camera layer visible during an explicit diagnostic recording', async () => {
     setupCamera()
-    render(<App />)
+    renderWithCamera(<App />)
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
     const layer = screen.getByTestId('camera-interaction-layer')
     expect(layer).toHaveClass('is-hidden')
@@ -438,7 +455,7 @@ describe('scanner and player producer', () => {
     expect(document.querySelector('video')).toBeInTheDocument()
   })
 
-  it('auto-starts exactly once through StrictMode effect replay', async () => {
+  it('stays camera-free through StrictMode effect replay and starts once on request', async () => {
     const camera = setupCamera()
     render(
       <StrictMode>
@@ -446,6 +463,9 @@ describe('scanner and player producer', () => {
       </StrictMode>,
     )
 
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 0)) })
+    expect(camera.getUserMedia).not.toHaveBeenCalled()
+    await userEvent.click(screen.getByRole('button', { name: 'Start Camera' }))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
     expect(camera.getUserMedia).toHaveBeenCalledOnce()
   })
@@ -461,7 +481,7 @@ describe('scanner and player producer', () => {
     vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1))
     vi.stubGlobal('cancelAnimationFrame', vi.fn())
     const workers = [new FakeWorker(), new FakeWorker()]
-    render(<App workerFactory={() => workers.shift() as unknown as Worker} />)
+    renderWithCamera(<App workerFactory={() => workers.shift() as unknown as Worker} />)
 
     await waitFor(() => expect(screen.getByRole('button', { name: 'Stop Camera' })).toBeInTheDocument())
     await userEvent.click(screen.getByRole('button', { name: 'Stop Camera' }))
@@ -483,7 +503,7 @@ describe('scanner and player producer', () => {
       configurable: true,
       value: { getUserMedia: vi.fn(() => new Promise<MediaStream>(() => undefined)) },
     })
-    render(<App />)
+    renderWithCamera(<App />)
     expect(await screen.findByRole('button', { name: 'Starting…' })).toBeDisabled()
     expect(screen.getByRole('status')).toHaveTextContent('Waiting for camera permission')
   })
@@ -498,7 +518,7 @@ describe('scanner and player producer', () => {
   it('offers Start Camera after an unexpected startup error', async () => {
     setupCamera()
     vi.mocked(HTMLMediaElement.prototype.play).mockRejectedValueOnce(new Error('play failed'))
-    render(<App />)
+    renderWithCamera(<App />)
     await waitFor(() => expect(document.querySelector('.camera-action-notice')).toHaveTextContent('The QR scanner stopped'))
     expect(screen.getByRole('button', { name: 'Start Camera' })).toBeEnabled()
     expect(screen.getByRole('status')).toHaveTextContent('The QR scanner stopped')
@@ -512,7 +532,7 @@ describe('scanner and player producer', () => {
       markerShape: 'square',
     }))
     setupCamera()
-    render(<App />)
+    renderWithCamera(<App />)
     await waitFor(() => expect(screen.getByRole('button', { name: 'Stop Camera' })).toBeInTheDocument())
     expect(screen.queryByLabelText('Camera debug tools')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Scanner diagnostics')).not.toBeInTheDocument()
@@ -527,7 +547,7 @@ describe('scanner and player producer', () => {
     Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } })
     const { stream, track } = mediaStream()
     const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
-    const view = render(<App workerFactory={() => new FakeWorker() as unknown as Worker} />)
+    const view = renderWithCamera(<App workerFactory={() => new FakeWorker() as unknown as Worker} />)
     await waitFor(() => expect(getUserMedia).toHaveBeenCalledOnce())
 
     view.unmount()
@@ -541,7 +561,7 @@ describe('scanner and player producer', () => {
     vi.useFakeTimers()
     const camera = setupCamera()
     const worker = new FakeWorker()
-    render(<App
+    renderWithCamera(<App
       workerFactory={() => worker as unknown as Worker}
       fetchGames={vi.fn().mockResolvedValue([])}
       fetchSessions={vi.fn().mockResolvedValue([])}
@@ -565,7 +585,7 @@ describe('scanner and player producer', () => {
     const camera = setupCamera()
     const worker = new FakeWorker()
     const checkInPlayer = vi.fn()
-    render(<App
+    renderWithCamera(<App
       workerFactory={() => worker as unknown as Worker}
       checkInPlayer={checkInPlayer}
       fetchGames={vi.fn().mockResolvedValue([])}
@@ -605,7 +625,7 @@ describe('scanner and player producer', () => {
     vi.useFakeTimers()
     const camera = setupCamera()
     const worker = new FakeWorker()
-    render(<App
+    renderWithCamera(<App
       workerFactory={() => worker as unknown as Worker}
       fetchGames={vi.fn().mockResolvedValue([])}
       gamesPollIntervalMs={1_000_000}
@@ -658,7 +678,7 @@ describe('scanner and player producer', () => {
     vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1))
     vi.stubGlobal('cancelAnimationFrame', vi.fn())
     const workers = [new FakeWorker(), new FakeWorker()]
-    render(<App
+    renderWithCamera(<App
       workerFactory={() => workers.shift() as unknown as Worker}
       fetchGames={vi.fn().mockResolvedValue([])}
       gamesPollIntervalMs={1_000_000}
@@ -675,14 +695,14 @@ describe('scanner and player producer', () => {
     expect(second.track.stop).toHaveBeenCalledOnce()
   })
 
-  it('auto-reports permission and availability failures and permits manual retry', async () => {
+  it('reports permission and availability failures after Start Camera and permits retry', async () => {
     setupCamera()
     const retry = mediaStream()
     const getUserMedia = vi.fn()
       .mockRejectedValueOnce(new DOMException('denied', 'NotAllowedError'))
       .mockResolvedValueOnce(retry.stream)
     Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } })
-    render(<App workerFactory={() => new FakeWorker() as unknown as Worker} />)
+    renderWithCamera(<App workerFactory={() => new FakeWorker() as unknown as Worker} />)
     expect(await screen.findByRole('status')).toHaveTextContent('Camera permission was denied')
     expect(screen.getByTestId('camera-interaction-layer')).toHaveClass('is-hidden')
     expect(screen.queryByText('Scanning for a QR code', { selector: ':not(.visually-hidden)' })).not.toBeInTheDocument()
@@ -696,10 +716,10 @@ describe('scanner and player producer', () => {
     expect(getUserMedia).toHaveBeenCalledTimes(2)
   })
 
-  it('auto-reports a missing camera API with a disabled unavailable control', async () => {
+  it('reports a missing camera API only after Start Camera', async () => {
     Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined })
     vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
-    render(<App workerFactory={() => new FakeWorker() as unknown as Worker} />)
+    renderWithCamera(<App workerFactory={() => new FakeWorker() as unknown as Worker} />)
     expect(await screen.findByRole('status')).toHaveTextContent('No camera is available')
 
     expect(screen.getByRole('button', { name: 'Camera unavailable' })).toBeDisabled()
@@ -718,7 +738,7 @@ describe('scanner and player producer', () => {
         ],
       }]),
     }
-    render(<App
+    renderWithCamera(<App
       workerFactory={workerFactory}
       nativeDetectorFactory={() => nativeDetector}
     />)
@@ -758,7 +778,7 @@ describe('scanner and player producer', () => {
     const camera = setupCamera()
     const worker = new FakeWorker()
     const detect = vi.fn().mockResolvedValue([])
-    render(<App
+    renderWithCamera(<App
       workerFactory={() => worker as unknown as Worker}
       nativeDetectorFactory={() => ({ detect })}
     />)
@@ -793,7 +813,7 @@ describe('scanner and player producer', () => {
         { x: 140, y: 140 }, { x: 100, y: 140 },
       ],
     }
-    render(<App
+    renderWithCamera(<App
       workerFactory={() => worker as unknown as Worker}
       nativeDetectorFactory={() => ({ detect: vi.fn().mockResolvedValue([nativeDetection]) })}
     />)
@@ -821,9 +841,11 @@ describe('scanner and player producer', () => {
   })
 
   it('keeps lower-resolution tracking running while decode is pending without a queue', async () => {
+    let now = 1_000
+    vi.spyOn(performance, 'now').mockImplementation(() => now)
     const camera = setupCamera()
     const worker = new FakeWorker()
-    render(<App
+    renderWithCamera(<App
       workerFactory={() => worker as unknown as Worker}
       nativeDetectorFactory={() => ({ detect: vi.fn().mockResolvedValue([]) })}
     />)
@@ -835,14 +857,17 @@ describe('scanner and player producer', () => {
     })
 
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
-    act(() => camera.callbacks.shift()?.(performance.now() + 400))
+    now = 1_400
+    act(() => camera.callbacks.shift()?.(now))
     const request = worker.postMessage.mock.calls[0][0] as DecodeRequest
     expect(camera.context.drawImage).toHaveBeenCalledTimes(2)
 
-    act(() => camera.callbacks.shift()?.(performance.now() + 500))
+    now = 1_500
+    act(() => camera.callbacks.shift()?.(now))
     expect(camera.context.drawImage).toHaveBeenCalledTimes(3)
     expect(camera.context.drawImage).toHaveBeenCalledWith(video, 0, 0, 640, 360)
 
+    now = 1_503
     act(() => worker.respond({
       type: 'result',
       id: request.id,
@@ -850,15 +875,19 @@ describe('scanner and player producer', () => {
       detections: [],
       elapsedMs: 3,
     }))
-    act(() => camera.callbacks.shift()?.(performance.now() + 510))
+    now = 1_510
+    act(() => camera.callbacks.shift()?.(now))
     expect(camera.context.drawImage).toHaveBeenCalledWith(video, 0, 0, 640, 360)
   })
 
   it('registers the first decode to its source frame, replays it, and never queues optical frames', async () => {
+    vi.useFakeTimers()
+    let now = 1_000
+    vi.spyOn(performance, 'now').mockImplementation(() => now)
     const camera = setupCamera()
     const decoder = new FakeWorker()
     const optical = new FakeOpticalWorker()
-    render(<App
+    renderWithCamera(<App
       workerFactory={() => decoder as unknown as Worker}
       openCvWorkerFactory={() => optical as unknown as Worker}
       nativeDetectorFactory={() => null}
@@ -869,12 +898,14 @@ describe('scanner and player producer', () => {
       videoHeight: { configurable: true, value: 1080 },
       readyState: { configurable: true, value: HTMLMediaElement.HAVE_CURRENT_DATA },
     })
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
-    await act(async () => undefined)
+    await act(async () => vi.advanceTimersByTimeAsync(0))
+    expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code')
 
-    const decodeCapturedAt = performance.now() + 400
+    now = 1_400
+    const decodeCapturedAt = now
     act(() => camera.callbacks.shift()?.(decodeCapturedAt))
     const decode = decoder.postMessage.mock.calls[0][0] as DecodeRequest
+    now += 5
     await act(async () => decoder.respond({
       type: 'result',
       id: decode.id,
@@ -889,7 +920,8 @@ describe('scanner and player producer', () => {
       elapsedMs: 5,
     }))
 
-    act(() => camera.callbacks.shift()?.(performance.now() + 500))
+    now = decodeCapturedAt + 100
+    act(() => camera.callbacks.shift()?.(now))
     const reanchor = optical.postMessage.mock.calls
       .map(([request]) => request as OpticalFlowRequest)
       .find((request) => request.type === 'reanchor')
@@ -910,10 +942,16 @@ describe('scanner and player producer', () => {
         ]),
       }],
     })
-    act(() => camera.callbacks.shift()?.(performance.now() + 600))
+    expect(reanchor.anchors[0].frames.map(({ capturedAt }) => capturedAt))
+      .toEqual([decodeCapturedAt, decodeCapturedAt + 100])
+    now = decodeCapturedAt + 200
+    act(() => camera.callbacks.shift()?.(now))
     expect(optical.postMessage.mock.calls.filter(([request]) => request.type === 'reanchor'))
       .toHaveLength(1)
-    act(() => optical.respond({
+    expect(optical.postMessage.mock.calls.filter(([request]) => request.type === 'frame'))
+      .toHaveLength(0)
+    now += 4
+    await act(async () => optical.respond({
       type: 'result',
       id: reanchor.id,
       generation: reanchor.generation,
@@ -921,9 +959,11 @@ describe('scanner and player producer', () => {
       elapsedMs: 4,
       diagnostics: { accepted: 0, rejected: 0, rejectionReasons: [] },
     }))
-    act(() => camera.callbacks.shift()?.(performance.now() + 700))
-    expect(optical.postMessage.mock.calls.filter(([request]) => request.type === 'frame'))
-      .toHaveLength(1)
+    now = decodeCapturedAt + 300
+    act(() => camera.callbacks.shift()?.(now))
+    const frames = optical.postMessage.mock.calls.filter(([request]) => request.type === 'frame')
+    expect(frames).toHaveLength(1)
+    expect(frames[0][0]).toMatchObject({ capturedAt: now, width: 640, height: 360 })
   })
 
   it('reports negotiated camera settings, optional tuning, and opt-in zoom', async () => {
@@ -949,7 +989,7 @@ describe('scanner and player producer', () => {
     })
     let now = 1_000
     vi.spyOn(performance, 'now').mockImplementation(() => now)
-    render(<App nativeDetectorFactory={() => ({ detect: vi.fn().mockResolvedValue([]) })} />)
+    renderWithCamera(<App nativeDetectorFactory={() => ({ detect: vi.fn().mockResolvedValue([]) })} />)
     const video = screen.getByLabelText('Mirrored live camera preview')
     Object.defineProperties(video, {
       videoWidth: { configurable: true, value: 1920 },
@@ -997,7 +1037,7 @@ describe('scanner and player producer', () => {
     }
     const workerFactory = vi.fn(() => new FailingWorker() as unknown as Worker)
     const jsQrWorkerFactory = vi.fn(() => new FakeWorker() as unknown as Worker)
-    render(<App
+    renderWithCamera(<App
       workerFactory={workerFactory}
       jsQrWorkerFactory={jsQrWorkerFactory}
       nativeDetectorFactory={() => nativeDetector}
@@ -1050,7 +1090,7 @@ describe('scanner and player producer', () => {
       blackPlayer: { id: 1000, name: 'Black', rating: 700 },
       whitePlayer: { id: 1001, name: 'White', rating: 700 },
     }
-    render(<App
+    renderWithCamera(<App
       nativeDetectorFactory={() => ({ detect: vi.fn(async () => detections) })}
       fetchGames={vi.fn().mockResolvedValue({ games: [game], recentGames: [] })}
       finalizeGame={finalizeGame}
@@ -1111,6 +1151,7 @@ describe('scanner and player producer', () => {
   })
 
   it('reveals dual-player result targets, suppresses check-in, and submits once after the hold', async () => {
+    vi.useFakeTimers()
     const camera = setupCamera()
     let now = 1_000
     vi.spyOn(performance, 'now').mockImplementation(() => now)
@@ -1160,7 +1201,7 @@ describe('scanner and player producer', () => {
       currentGames = []
       return completedGame
     })
-    render(<App
+    renderWithCamera(<App
       nativeDetectorFactory={() => nativeDetector}
       fetchGames={vi.fn(async () => ({ games: currentGames, recentGames: [] }))}
       checkInPlayer={checkInPlayer}
@@ -1176,7 +1217,8 @@ describe('scanner and player producer', () => {
       clientHeight: { configurable: true, value: 300 },
       readyState: { configurable: true, value: HTMLMediaElement.HAVE_CURRENT_DATA },
     })
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
+    await act(async () => vi.advanceTimersByTimeAsync(0))
+    expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code')
 
     for (let index = 0; index < 2; index += 1) {
       now += 100
@@ -1194,16 +1236,17 @@ describe('scanner and player producer', () => {
     expect(within(compactWinner).getByText('White: hold QR here'))
       .toHaveAttribute('aria-hidden', 'true')
     expect(screen.getByRole('group', { name: 'Black, right lane, choose loser' })).toBeInTheDocument()
+    expect(finalizeGame).not.toHaveBeenCalled()
     for (let index = 0; index < 21; index += 1) {
       now += 100
       await act(async () => camera.callbacks.shift()?.(now))
     }
-    await waitFor(() => expect(finalizeGame).toHaveBeenCalledWith(
+    expect(finalizeGame).toHaveBeenCalledWith(
       1, '1-0', expect.any(AbortSignal),
-    ))
+    )
     expect(finalizeGame).toHaveBeenCalledTimes(1)
     expect(checkInPlayer).not.toHaveBeenCalled()
-    expect(await screen.findByText('White 714(+14) def. Black 686(-14)')).toBeInTheDocument()
+    expect(screen.getByText('White 714(+14) def. Black 686(-14)')).toBeInTheDocument()
     expect(screen.getByTestId('camera-interaction-layer')).toHaveClass('is-visible')
     const completedPlayerDetection = {
       rawValue: payload(1001, 'White'),
@@ -1231,9 +1274,11 @@ describe('scanner and player producer', () => {
     }
     expect(finalizeGame).toHaveBeenCalledTimes(1)
     expect(checkInPlayer).not.toHaveBeenCalled()
-    await waitFor(() =>
-      expect(screen.queryByText('White 714(+14) def. Black 686(-14)'))
-          .not.toBeInTheDocument())
+    await act(async () => vi.advanceTimersByTimeAsync(99))
+    expect(screen.getByText('White 714(+14) def. Black 686(-14)')).toBeInTheDocument()
+    await act(async () => vi.advanceTimersByTimeAsync(1))
+    expect(screen.queryByText('White 714(+14) def. Black 686(-14)')).not.toBeInTheDocument()
+    expect(screen.getByTestId('camera-interaction-layer')).toHaveClass('is-hidden')
     detections = [completedPlayerDetection, newPlayerDetection]
     for (let index = 0; index < 2; index += 1) {
       now += 100
@@ -1255,7 +1300,7 @@ describe('scanner and player producer', () => {
       now += 100
       await act(async () => camera.callbacks.shift()?.(now))
     }
-    await waitFor(() => expect(checkInPlayer).toHaveBeenCalledTimes(1))
+    expect(checkInPlayer).toHaveBeenCalledTimes(1)
     expect(checkInPlayer).toHaveBeenCalledWith(
       expect.objectContaining({ playerId: 1002 }),
       expect.any(AbortSignal),
@@ -1301,7 +1346,7 @@ describe('scanner and player producer', () => {
       whiteRatingDelta: 0,
       blackRatingDelta: 0,
     })
-    render(<App
+    renderWithCamera(<App
       nativeDetectorFactory={() => ({ detect: vi.fn(async () => detections) })}
       resolvePlayer={resolvePlayer}
       finalizeGame={finalizeGame}
@@ -1369,7 +1414,7 @@ describe('scanner and player producer', () => {
     }
     const finalizeGame = vi.fn()
     const checkInPlayer = vi.fn()
-    render(<App
+    renderWithCamera(<App
       nativeDetectorFactory={() => nativeDetector}
       fetchGames={vi.fn().mockResolvedValue({ games: [game], recentGames: [] })}
       checkInPlayer={checkInPlayer}
@@ -1407,7 +1452,7 @@ describe('scanner and player producer', () => {
   it('renders player-friendly and raw overlays, ignores stale worker results, and has no result panel', async () => {
     const camera = setupCamera()
     const workers: FakeWorker[] = []
-    render(<App workerFactory={() => {
+    renderWithCamera(<App workerFactory={() => {
       const worker = new FakeWorker()
       workers.push(worker)
       return worker as unknown as Worker
@@ -1494,7 +1539,7 @@ describe('scanner and player producer', () => {
         { x: 360, y: 50 }, { x: 340, y: 50 },
       ],
     }
-    render(<App
+    renderWithCamera(<App
       nativeDetectorFactory={() => ({ detect: vi.fn().mockResolvedValue([detection]) })}
       resolvePlayer={resolvePlayer}
       checkInPlayer={checkInPlayer}
@@ -1537,7 +1582,7 @@ describe('scanner and player producer', () => {
       signal = nextSignal
       return new Promise<never>(() => undefined)
     })
-    const view = render(<App
+    const view = renderWithCamera(<App
       nativeDetectorFactory={() => ({ detect: vi.fn().mockResolvedValue([{
         rawValue: 'SC1:YA',
         cornerPoints: [
@@ -1565,7 +1610,7 @@ describe('scanner and player producer', () => {
     expect(signal?.aborted).toBe(true)
 
     const secondCamera = setupCamera()
-    render(<App
+    renderWithCamera(<App
       nativeDetectorFactory={() => ({ detect: vi.fn().mockResolvedValue([{
         rawValue: 'SC1:YA',
         cornerPoints: [
@@ -1606,7 +1651,7 @@ describe('scanner and player producer', () => {
       .mockResolvedValue({
         v: 1 as const, kind: 'player' as const, playerId: 1234, name: 'Ada',
       })
-    render(<App
+    renderWithCamera(<App
       nativeDetectorFactory={() => ({ detect: vi.fn().mockResolvedValue([{
         rawValue: 'SC1:YA',
         cornerPoints: [
@@ -1692,7 +1737,7 @@ describe('scanner and player producer', () => {
         resolveRefresh = resolve
       }))
       .mockResolvedValue([otherGame, checkedInGame])
-    render(<App
+    renderWithCamera(<App
       workerFactory={() => worker as unknown as Worker}
       checkInPlayer={checkInPlayer}
       fetchGames={fetchGames}
@@ -1803,7 +1848,7 @@ describe('scanner and player producer', () => {
       blackPlayerId: 1444,
       blackPlayer: { id: 1444, name: 'Grace', rating: 700 },
     }
-    render(<App
+    renderWithCamera(<App
       nativeDetectorFactory={() => nativeDetector}
       checkInPlayer={vi.fn().mockResolvedValue({ status: 'waiting', side: 'black', game })}
       fetchGames={vi.fn().mockResolvedValueOnce([otherGame]).mockResolvedValue([game, otherGame])}
@@ -1891,7 +1936,7 @@ describe('scanner and player producer', () => {
     const fetchGames = vi.fn()
       .mockResolvedValueOnce([otherGame])
       .mockImplementationOnce(() => new Promise<typeof game[]>(() => undefined))
-    render(<App
+    renderWithCamera(<App
       nativeDetectorFactory={() => nativeDetector}
       checkInPlayer={vi.fn().mockResolvedValue({ status: 'waiting', side: 'white', game })}
       fetchGames={fetchGames}
@@ -1930,7 +1975,7 @@ describe('scanner and player producer', () => {
   it('keeps native acquisition alive after a worker error', async () => {
     const camera = setupCamera()
     const worker = new FakeWorker()
-    render(<App
+    renderWithCamera(<App
       workerFactory={() => worker as unknown as Worker}
       nativeDetectorFactory={() => ({ detect: vi.fn().mockResolvedValue([]) })}
     />)
@@ -1953,7 +1998,7 @@ describe('scanner and player producer', () => {
   it('handles a worker failure before the first decode exactly once without stopping native', async () => {
     const camera = setupCamera()
     const worker = new FakeWorker()
-    render(<App
+    renderWithCamera(<App
       workerFactory={() => worker as unknown as Worker}
       nativeDetectorFactory={() => ({ detect: vi.fn().mockResolvedValue([]) })}
     />)
@@ -2108,7 +2153,7 @@ describe('scanner and player producer', () => {
       requestVideoFrameCallback: { configurable: true, value: callback },
       cancelVideoFrameCallback: { configurable: true, value: cancel },
     })
-    render(<App workerFactory={() => new FakeWorker() as unknown as Worker} />)
+    renderWithCamera(<App workerFactory={() => new FakeWorker() as unknown as Worker} />)
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
     expect(callback).toHaveBeenCalled()
     act(() => camera.track.end())
@@ -2127,7 +2172,7 @@ describe('scanner and player producer', () => {
     })
     const detect = vi.fn().mockResolvedValue([])
     const nativeDetector: NativeBarcodeDetector = { detect }
-    render(<App nativeDetectorFactory={() => nativeDetector} />)
+    renderWithCamera(<App nativeDetectorFactory={() => nativeDetector} />)
     const video = screen.getByLabelText('Mirrored live camera preview')
     Object.defineProperties(video, {
       videoWidth: { configurable: true, value: 1920 },
@@ -2195,7 +2240,7 @@ describe('ongoing games', () => {
       })
     })
     const checkInPlayer = vi.fn()
-    render(<App
+    renderWithCamera(<App
       nativeDetectorFactory={() => ({ detect })}
       fetchGames={vi.fn().mockResolvedValue({ games: [game], recentGames: [] })}
       checkInPlayer={checkInPlayer}
@@ -2408,7 +2453,8 @@ describe('ongoing games', () => {
   })
 
   it('renders the global Ongoing Games rail inside the leaderboard tab', async () => {
-    render(<App fetchGames={vi.fn().mockResolvedValue([game])} gamesPollIntervalMs={60_000} />)
+    const view = render(<App headerActions={<button type="button">Session controls</button>}
+      fetchGames={vi.fn().mockResolvedValue([game])} gamesPollIntervalMs={60_000} />)
     await userEvent.click(screen.getByRole('tab', { name: 'Leaderboard' }))
     const ongoingList = await screen.findByRole('region', { name: 'Ongoing games' })
     expect(screen.getByRole('heading', { level: 1, name: 'Sunset Chess' })).toHaveClass('visually-hidden')
@@ -2425,6 +2471,10 @@ describe('ongoing games', () => {
     expect(document.querySelector('.scanner-card, .center-stage, .right-rail')).not.toBeInTheDocument()
     const leaderboard = document.querySelector<HTMLElement>('.leaderboard')
     expect(main).toContainElement(document.querySelector('.brand-header'))
+    expect(document.querySelector('.brand-header')).toContainElement(
+      screen.getByRole('button', { name: 'Session controls' }),
+    )
+    expect([...view.container.children]).toEqual([screen.getByRole('main')])
     expect(document.querySelector('.scanner-panel')).not.toBeInTheDocument()
     expect(main).toContainElement(leaderboard)
     expect(ongoingColumn).toContainElement(liveGames)
