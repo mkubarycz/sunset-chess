@@ -1,6 +1,123 @@
 # Sunset Chess 1.4
 
-A local-first QR camera scanner with a SQLite/MCP control plane.
+A QR camera scanner with PostgreSQL persistence, Microsoft Entra sign-in, and an
+HTTP/MCP control plane. Camera frames remain in the browser.
+
+## Azure evaluation and isolated development
+
+The private evaluation URL is
+<https://sunset-chess-online.thankfulsmoke-f2b8c401.northcentralus.azurecontainerapps.io>.
+[azure.json](azure.json) identifies the subscription, tenant, application, managed
+identity, registry, and PostgreSQL database. The application uses North Central
+US consumption hosting; its PostgreSQL 16 B1ms database uses Central US because
+the nearer checked regions restricted provisioning or lacked B1ms capacity.
+The estimated light-use budget is US$30/month, with resource-group budget
+notifications at 80% and 100%; a budget is not a hard spending cap. The
+subscription's existing spending limit was not changed. Visual Studio credits
+are for development/evaluation; confirm eligibility before regular club use.
+
+**The SQLite instance at port 4176 is protected and independent.** This branch's
+deployment must never restart, migrate, or mount its live storage. The cloud data
+was imported from a verified online SQLite backup, not from a raw live-file copy.
+There is no synchronization back to either legacy local instance.
+
+### Sign-in and access
+
+- The whole website, data APIs, and MCP endpoint require authentication. Only
+  health/readiness and the necessary sign-in endpoints are anonymous.
+- Microsoft hosts account authentication; this application never receives a
+  user's password. Authenticator, passkeys, and MFA depend on the account and
+  tenant policy, not on this application merely enabling Microsoft sign-in.
+- `ENTRA_ALLOWED_USER_IDS` explicitly approves tenant user object IDs. Initially
+  only the owner's account is approved. To add a teacher, invite their existing
+  Microsoft identity to the tenant, have them redeem the invitation, and add
+  that guest's **object ID in this tenant** to the application's allowlist.
+  Update the Azure Container App environment setting; do not grant Azure
+  subscription or database permissions. Students do not need accounts.
+- Browser sessions use encrypted, HTTP-only cookies, expiry, logout, PKCE,
+  state/nonce checks, and same-origin mutation checks. The account menu provides
+  sign-out and an expired-session sign-in action.
+- API/MCP agents require approved-user v2 access tokens with the
+  `api://<application-client-id>/access_as_user` delegated scope. App-only tokens
+  and raw `X-MS-*` headers are not authorization. Unattended identities are not
+  enabled.
+- The cloud database uses its application's managed identity, verified TLS,
+  password authentication disabled, and only explicit egress IP firewall rules.
+  Azure retains managed backups for seven days. The browser has no database
+  credentials.
+
+### Local development
+
+Use Node 22.13+ and Docker. Copy [.env.example](.env.example) to a private,
+Git-ignored `.env` and supply a **separate development Entra registration** with
+the web callback `http://localhost:4180/auth/callback`. Generate the session key
+with `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"`.
+Use a random hexadecimal PostgreSQL development password in both connection
+URLs. Never copy production database records or production client secrets into
+routine development.
+
+```sh
+npm ci
+docker compose up --detach --wait postgres
+npm run build
+npm run dev:server
+```
+
+Open <http://localhost:4180>. Alternatively, `npm run deploy:docker` builds and
+runs both development containers. [compose.yaml](compose.yaml) uses only ports
+4180/55432, containers prefixed `sunset-chess-cloud-development`, and its own
+PostgreSQL volume. It does not reference port 4176 or either legacy volume.
+
+`npm run test:local` loads the explicit `TEST_DATABASE_URL` from `.env`. Database
+tests accept only a loopback server and create/drop uniquely named test schemas;
+they never fall back to the application or cloud connection URL. Do not run
+production builds concurrently with HTTP integration tests, because both use
+`dist`.
+
+For supervised agents:
+
+```sh
+npm run agent:login -- -- your-agent-command
+```
+
+The helper opens Microsoft sign-in and supplies a short-lived
+`SUNSET_CHESS_ACCESS_TOKEN` only to the child environment. The child can use it
+for API/MCP requests; do not print it or put it in command-line arguments.
+The helper needs only tenant, API client, and public CLI client IDs, not the web
+client secret. Development and cloud use different API audiences.
+
+### Cloud deployment and recovery
+
+After tests, build, and lint pass, use:
+
+```sh
+npm run deploy:azure -- --confirm-resource-group rg-sunset-chess-online-eastus
+```
+
+The guarded [deployment command](scripts/deploy-azure.ts) verifies the subscription
+tenant and destination, builds a Linux/amd64 image in the private registry,
+updates only the named Azure app, refreshes its explicit egress firewall rules,
+and waits for HTTPS health. Initial creation additionally requires a private
+mode-600 `--runtime-config` file; it must never be committed. Existing image-only
+updates retain Azure-hosted secrets. Rotate Entra client secrets before their
+expiry and update the corresponding Container App secret. No deployment command
+in this branch targets the preserved SQLite instances.
+
+`npm run migrate:postgres` initializes the explicitly configured PostgreSQL
+schema. `npm run import:sqlite -- --snapshot <backup> --manifest <manifest>
+--sha256 <pinned-hash> --confirm-empty-destination` imports only a verified
+standalone SQLite snapshot into an empty destination. It compares all imported
+rows, checks the rating projection, preserves source migration provenance,
+advances identities, and rolls back on failure. Import is never automatic at
+startup; rerunning against a populated destination is refused.
+
+Before future cloud application changes, take a native PostgreSQL
+`pg_dump --format=custom` backup using an approved encrypted connection and a
+short-lived Entra database token, retain it outside the worktree/live storage,
+and verify it by restoring into an isolated disposable database. Do not use
+the legacy SQLite backup helper for PostgreSQL. Azure point-in-time recovery
+must create a separately approved server; never restore over a running database.
+Test write behavior only against synthetic/disposable data.
 
 ## Features
 
@@ -40,7 +157,8 @@ A local-first QR camera scanner with a SQLite/MCP control plane.
   horizontal page overflow on desktop and mobile.
 - Smooth camera capture using `requestVideoFrameCallback` (with RAF fallback), an ideal
   1920×1080/60 FPS request, and a non-exclusive 3840×2160 ceiling
-- Automatic camera startup on mount, with manual retry when permission or hardware is unavailable
+- Camera stays off on startup. Permission is requested only after Start Camera
+  or an explicit player-code scan, with manual retry when permission or hardware is unavailable.
 - Five-minute camera inactivity shutdown, reset by every decoded QR code (including arbitrary payloads), with a Start Camera action
 - Complementary native `BarcodeDetector` and ZXing-C++ WebAssembly multi-QR
   scanning, with worker-based `jsQR` as an additional staggered attempt
@@ -999,17 +1117,16 @@ addressed before merging; automatic review does not merge a pull request.
 This is a GitHub repository setting, not a local agent or Actions workflow.
 Checking out this repository does not install the policy in another repository.
 
-## Container
+## Protected legacy SQLite instance
 
 ```sh
-npm run deploy:docker
+curl --fail http://localhost:4176/health
 ```
 
-The Compose definition applies the same ownership labels, port mapping, and
-named volume expected by the Working Memory desktop launcher. Use this command
-instead of a manual `docker run`; an unlabeled container is intentionally
-rejected by the launcher. Container recreation and restart preserve the
-database. This branch deploys **Sunset Chess 1.4** using image `sunset-chess:1.4`,
+This section describes the preserved deployment, not this branch's cloud or
+development target. Its configuration remains in the original worktree.
+Do not redeploy or stop it without separate explicit approval.
+The preserved **Sunset Chess 1.4** uses image `sunset-chess:1.4`,
 container `working-memory-sunset-chess-1-4`, claim and Compose project
 `sunset-chess-1-4`, host port 4176 (container port 4175), and named volume
 `working-memory-sunset-chess-1-4-data`. Open <http://localhost:4176>;
@@ -1033,9 +1150,8 @@ have WAL state), mount the original volume writable, or overwrite an existing
 1.4 database when deploying. After cloning, both environments are independent:
 changes in one are not synchronized to the other.
 
-To reset only the 1.4 environment,
-stop/remove the container and explicitly remove the volume yourself; the
-application never deletes the volume automatically.
+Do not reset this preserved environment or remove its volume during cloud
+development. Its application never deletes the volume automatically.
 
 ### Back up before development
 
@@ -1085,6 +1201,6 @@ replace `/data/sunset-chess.sqlite` with the verified snapshot and ensure no old
 sidecars remain at the database path. Transfer the snapshot and its manifest
 with `docker cp` if Docker cannot bind-mount the host backup directory. Verify
 the manifest hash, integrity, and foreign keys before replacing the database.
-Restart the current application so its pending schema migrations run, and verify
+Restart its original SQLite application image, not this PostgreSQL branch, and verify
 `/health`, players, sessions, and results. Never restore over a running SQLite
 database or touch the original Sunset Chess environment.

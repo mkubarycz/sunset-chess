@@ -1,4 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Database } from './database.js';
+import { DatabaseError } from 'pg';
 import { randomInt } from 'node:crypto';
 import { ConflictError, NotFoundError, StartedGameError, ValidationError } from './errors.js';
 import { calculateElo, INITIAL_RATING } from './ratings.js';
@@ -162,8 +163,9 @@ function validateSessionName(rawName: string): string {
   return name;
 }
 
-function sqliteMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function databaseError(error: unknown, code: string, constraint?: string): boolean {
+  return error instanceof DatabaseError && error.code === code
+    && (constraint === undefined || error.constraint === constraint);
 }
 
 function validatePlayerInput(id: number, rawName: string): string {
@@ -185,131 +187,134 @@ function validateScanningIdentifier(value: string): string {
 
 export class ChessRepository {
   constructor(
-    private readonly db: DatabaseSync,
+    private readonly db: Database,
     private readonly randomIndex: RandomIndex = randomInt,
   ) {}
 
-  listClubSessions(): ClubSession[] {
-    return (this.db.prepare(`
-      SELECT e.id, e.type, e.name, e.createdAt, e.closedAt, e.deletedAt, e.active, e.pairingMode,
-        COUNT(DISTINCT ep.playerId) AS playerCount,
-        COUNT(DISTINCT g.id) AS gameCount,
+  async listClubSessions(): Promise<ClubSession[]> {
+    return ((await this.db.query(`
+      SELECT e.id, e.type, e.name, e."createdAt", e."closedAt", e."deletedAt", e.active, e."pairingMode",
+        COUNT(DISTINCT ep."playerId") AS "playerCount",
+        COUNT(DISTINCT g.id) AS "gameCount",
         COUNT(DISTINCT CASE
-          WHEN g.result IS NULL AND g.cancelledAt IS NULL THEN g.id
-        END) AS activeGameCount
-      FROM ClubSessionResource AS e
-      LEFT JOIN CheckInResource AS ep ON ep.eventId = e.id
-      LEFT JOIN GameResource AS g ON g.eventId = e.id
-      WHERE e.type = 'club-session' AND e.deletedAt IS NULL
+          WHEN g.result IS NULL AND g."cancelledAt" IS NULL THEN g.id
+        END) AS "activeGameCount"
+      FROM "ClubSessionResource" AS e
+      LEFT JOIN "CheckInResource" AS ep ON ep."eventId" = e.id
+      LEFT JOIN "GameResource" AS g ON g."eventId" = e.id
+      WHERE e.type = 'club-session' AND e."deletedAt" IS NULL
       GROUP BY e.id
-      ORDER BY e.active DESC, e.createdAt DESC, e.id DESC
-    `).all() as unknown as Array<Omit<ClubSession, 'active'> & { active: number }>)
+      ORDER BY e.active DESC, e."createdAt" DESC, e.id DESC
+    `, [])).rows as unknown as Array<Omit<ClubSession, 'active'> & { active: number }>)
       .map((session) => ({ ...session, active: session.active === 1 }));
   }
 
-  listCheckIns(eventId?: number, playerId?: number): CheckIn[] {
+  async listCheckIns(eventId?: number, playerId?: number): Promise<CheckIn[]> {
     const conditions: string[] = [];
     const parameters: number[] = [];
     if (eventId !== undefined) {
-      conditions.push('eventId = ?');
+      conditions.push(`"eventId" = $${parameters.length + 1}`);
       parameters.push(eventId);
     }
     if (playerId !== undefined) {
-      conditions.push('playerId = ?');
+      conditions.push(`"playerId" = $${parameters.length + 1}`);
       parameters.push(playerId);
     }
-    return this.db.prepare(`
-      SELECT id, eventId, playerId, checkedInAt, checkedOutAt, gameId, placement, side
-      FROM CheckInResource
+    return (await this.db.query(`
+      SELECT id, "eventId", "playerId", "checkedInAt", "checkedOutAt", "gameId", placement, side
+      FROM "CheckInResource"
       ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
-      ORDER BY checkedInAt DESC, id DESC
-    `).all(...parameters) as unknown as CheckIn[];
+      ORDER BY "checkedInAt" DESC, id DESC
+    `, [...parameters])).rows as unknown as CheckIn[];
   }
 
-  getCheckIn(id: number): CheckIn {
-    const checkIn = this.db.prepare(`
-      SELECT id, eventId, playerId, checkedInAt, checkedOutAt, gameId, placement, side
-      FROM CheckInResource WHERE id = ?
-    `).get(id) as unknown as CheckIn | undefined;
+  async getCheckIn(id: number): Promise<CheckIn> {
+    const checkIn = (await this.db.query(`
+      SELECT id, "eventId", "playerId", "checkedInAt", "checkedOutAt", "gameId", placement, side
+      FROM "CheckInResource" WHERE id = $1
+    `, [id])).rows[0] as unknown as CheckIn | undefined;
     if (!checkIn) throw new NotFoundError(`Check-in ${id} was not found.`);
     return checkIn;
   }
 
-  getActiveClubSession(): ClubSession | null {
-    return this.listClubSessions().find((session) => session.active) ?? null;
+  async getActiveClubSession(): Promise<ClubSession | null> {
+    return (await this.listClubSessions()).find((session) => session.active) ?? null;
   }
 
-  getClubSession(id: number): ClubSession {
-    const session = this.listClubSessions().find((candidate) => candidate.id === id);
+  async getClubSession(id: number): Promise<ClubSession> {
+    const session = (await this.listClubSessions()).find((candidate) => candidate.id === id);
     if (!session) throw new NotFoundError(`Club session ${id} was not found.`);
     return session;
   }
 
-  softDeleteClubSession(id: number, now = () => new Date().toISOString()): ClubSession {
+  async softDeleteClubSession(id: number, now = () => new Date().toISOString()): Promise<ClubSession> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     const deletedAt = now();
     if (typeof deletedAt !== 'string' || Number.isNaN(Date.parse(deletedAt))) {
       throw new Error('Clock source returned an invalid ISO timestamp.');
     }
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const session = this.getClubSession(id);
+
+
+      const session = (await tx.getClubSession(id));
       if (session.playerCount !== 0 || session.gameCount !== 0) {
         throw new ConflictError('Only a session with zero check-ins and zero games can be deleted.');
       }
       const closedAt = session.closedAt ?? deletedAt;
-      this.db.prepare(`
-        UPDATE ClubSessionResource SET deletedAt = ?, active = 0, closedAt = ? WHERE id = ?
-      `).run(deletedAt, closedAt, id);
-      this.db.exec('COMMIT');
+      (await tx.db.query(`
+        UPDATE "ClubSessionResource" SET "deletedAt" = $1, active = 0, "closedAt" = $2 WHERE id = $3
+      `, [deletedAt, closedAt, id]));
+
       return { ...session, active: false, closedAt, deletedAt };
-    } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      throw error;
-    }
+
+
+    });
   }
 
-  listRatingEvents(playerId?: number): Array<RatingEvent & { playerId: number }> {
-    return this.db.prepare(`
-      SELECT id, playerId, gameId, previousRating, rating, delta, recordedAt,
-             reason, opponentId, result
-      FROM RatingEventResource
-      ${playerId === undefined ? '' : 'WHERE playerId = ?'}
-      ORDER BY recordedAt ASC, id ASC
-    `).all(...(playerId === undefined ? [] : [playerId])) as unknown as
+  async listRatingEvents(playerId?: number): Promise<Array<RatingEvent & { playerId: number }>> {
+    return (await this.db.query(`
+      SELECT id, "playerId", "gameId", "previousRating", rating, delta, "recordedAt",
+             reason, "opponentId", result
+      FROM "RatingEventResource"
+      ${playerId === undefined ? '' : 'WHERE "playerId" = $1'}
+      ORDER BY "recordedAt" ASC, id ASC
+    `, [...(playerId === undefined ? [] : [playerId])])).rows as unknown as
       Array<RatingEvent & { playerId: number }>;
   }
 
-  getRatingEvent(id: number): RatingEvent & { playerId: number } {
-    const event = this.listRatingEvents().find((candidate) => candidate.id === id);
+  async getRatingEvent(id: number): Promise<RatingEvent & { playerId: number }> {
+    const event = (await this.listRatingEvents()).find((candidate) => candidate.id === id);
     if (!event) throw new NotFoundError(`Rating event ${id} was not found.`);
     return event;
   }
 
-  listPairingCohorts(eventId?: number, playerId?: number): PairingCohort[] {
+  async listPairingCohorts(eventId?: number, playerId?: number): Promise<PairingCohort[]> {
     const conditions: string[] = [
-      'eventId IN (SELECT id FROM ClubSessionResource WHERE deletedAt IS NULL)',
+      '"eventId" IN (SELECT id FROM "ClubSessionResource" WHERE "deletedAt" IS NULL)',
     ];
     const parameters: number[] = [];
     if (eventId !== undefined) {
-      conditions.push('eventId = ?');
+      conditions.push(`"eventId" = $${parameters.length + 1}`);
       parameters.push(eventId);
     }
     if (playerId !== undefined) {
-      conditions.push('playerId = ?');
+      conditions.push(`"playerId" = $${parameters.length + 1}`);
       parameters.push(playerId);
     }
-    return this.db.prepare(`
-      SELECT eventId, playerId, cohort, snapshotRating
-      FROM PairingCohortResource
+    return (await this.db.query(`
+      SELECT "eventId", "playerId", cohort, "snapshotRating"
+      FROM "PairingCohortResource"
       ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
-      ORDER BY eventId, cohort, snapshotRating DESC, playerId
-    `).all(...parameters) as unknown as PairingCohort[];
+      ORDER BY "eventId", cohort, "snapshotRating" DESC, "playerId"
+    `, [...parameters])).rows as unknown as PairingCohort[];
   }
 
-  createClubSession(
+  async createClubSession(
     rawName?: string,
     now: () => string = () => new Date().toISOString(),
-  ): ClubSession {
+  ): Promise<ClubSession> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     const createdAt = now();
     if (typeof createdAt !== 'string' || Number.isNaN(Date.parse(createdAt))) {
       throw new Error('Clock source returned an invalid ISO timestamp.');
@@ -319,67 +324,76 @@ export class ChessRepository {
       day: 'numeric',
     })} Club Session`;
     const name = validateSessionName(rawName ?? defaultName);
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      if (this.db.prepare('SELECT 1 FROM ClubSessionResource WHERE active = 1').get()) {
+
+
+      if ((await tx.db.query('SELECT 1 FROM "ClubSessionResource" WHERE active = 1', [])).rows[0]) {
         throw new ConflictError('Close the active Club Session before creating another one.');
       }
-      const result = this.db.prepare(`
-        INSERT INTO ClubSessionResource(type, name, createdAt, active, pairingMode)
-        VALUES ('club-session', ?, ?, 1, 'club-session-pairing-1')
-      `).run(name, createdAt);
-      const eventId = Number(result.lastInsertRowid);
-      this.db.prepare(`
-        INSERT INTO PairingCohortResource(eventId, playerId, cohort, snapshotRating)
-        SELECT ?, id,
+      const result = (await tx.db.query(`
+        INSERT INTO "ClubSessionResource"(type, name, "createdAt", active, "pairingMode")
+        VALUES ('club-session', $1, $2, 1, 'club-session-pairing-1')
+       RETURNING id`, [name, createdAt]));
+      const eventId = Number(result.rows[0].id);
+      (await tx.db.query(`
+        INSERT INTO "PairingCohortResource"("eventId", "playerId", cohort, "snapshotRating")
+        SELECT $1, id,
           CASE NTILE(4) OVER (ORDER BY rating DESC, id ASC)
             WHEN 1 THEN 'A' WHEN 2 THEN 'B' WHEN 3 THEN 'C' ELSE 'D'
           END,
           rating
-        FROM PlayerResource
+        FROM "PlayerResource"
         ORDER BY rating DESC, id ASC
-      `).run(eventId);
-      const session = this.listClubSessions().find(({ id }) => id === eventId);
+      `, [eventId]));
+      const session = (await tx.listClubSessions()).find(({ id }) => id === eventId);
       if (!session) throw new Error('Created club session disappeared.');
-      this.db.exec('COMMIT');
+
       return session;
-    } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      throw error;
-    }
+
+
+    });
   }
 
-  updateClubSessionName(id: number, rawName: string): ClubSession {
+  async updateClubSessionName(id: number, rawName: string): Promise<ClubSession> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     const name = validateSessionName(rawName);
-    const result = this.db.prepare(`
-      UPDATE ClubSessionResource SET name = ?
-      WHERE id = ? AND type = 'club-session' AND deletedAt IS NULL
-    `).run(name, id);
-    if (result.changes === 0) throw new NotFoundError(`Club session ${id} was not found.`);
-    const session = this.listClubSessions().find((candidate) => candidate.id === id);
+    const result = (await tx.db.query(`
+      UPDATE "ClubSessionResource" SET name = $1
+      WHERE id = $2 AND type = 'club-session' AND "deletedAt" IS NULL
+    `, [name, id]));
+    if (result.rowCount === 0) throw new NotFoundError(`Club session ${id} was not found.`);
+    const session = (await tx.listClubSessions()).find((candidate) => candidate.id === id);
     if (!session) throw new Error(`Club session ${id} disappeared after update.`);
     return session;
+
+    });
   }
 
-  updateClubSessionPairingMode(id: number, pairingMode: PairingMode): ClubSession {
+  async updateClubSessionPairingMode(id: number, pairingMode: PairingMode): Promise<ClubSession> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     if (pairingMode !== 'club-session-pairing-1') {
       throw new ValidationError('Pairing mode must be club-session-pairing-1.');
     }
-    const result = this.db.prepare(`
-      UPDATE ClubSessionResource SET pairingMode = ?
-      WHERE id = ? AND type = 'club-session' AND deletedAt IS NULL
-    `).run(pairingMode, id);
-    if (result.changes === 0) throw new NotFoundError(`Club session ${id} was not found.`);
-    const session = this.listClubSessions().find((candidate) => candidate.id === id);
+    const result = (await tx.db.query(`
+      UPDATE "ClubSessionResource" SET "pairingMode" = $1
+      WHERE id = $2 AND type = 'club-session' AND "deletedAt" IS NULL
+    `, [pairingMode, id]));
+    if (result.rowCount === 0) throw new NotFoundError(`Club session ${id} was not found.`);
+    const session = (await tx.listClubSessions()).find((candidate) => candidate.id === id);
     if (!session) throw new Error(`Club session ${id} disappeared after update.`);
     return session;
+
+    });
   }
 
-  closeClubSession(
+  async closeClubSession(
     id: number,
     resolution: 'draw' | 'cancel',
     now: () => string = () => new Date().toISOString(),
-  ): ClubSession {
+  ): Promise<ClubSession> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     if (resolution !== 'draw' && resolution !== 'cancel') {
       throw new ValidationError('Session resolution must be draw or cancel.');
     }
@@ -387,124 +401,123 @@ export class ChessRepository {
     if (typeof closedAt !== 'string' || Number.isNaN(Date.parse(closedAt))) {
       throw new Error('Clock source returned an invalid ISO timestamp.');
     }
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const session = this.db.prepare(`
-        SELECT id, active FROM ClubSessionResource
-        WHERE id = ? AND type = 'club-session' AND deletedAt IS NULL
-      `).get(id) as { id: number; active: number } | undefined;
+
+
+      const session = (await tx.db.query(`
+        SELECT id, active FROM "ClubSessionResource"
+        WHERE id = $1 AND type = 'club-session' AND "deletedAt" IS NULL
+      `, [id])).rows[0] as { id: number; active: number } | undefined;
       if (!session) throw new NotFoundError(`Club session ${id} was not found.`);
       if (session.active !== 1) throw new ConflictError(`Club session ${id} is already closed.`);
-      const games = this.db.prepare(`
-        SELECT id, blackPlayerId, whitePlayerId
-        FROM GameResource
-        WHERE eventId = ? AND result IS NULL AND cancelledAt IS NULL
-        ORDER BY tableNumber, id
-      `).all(id) as unknown as Array<{
+      const games = (await tx.db.query(`
+        SELECT id, "blackPlayerId", "whitePlayerId"
+        FROM "GameResource"
+        WHERE "eventId" = $1 AND result IS NULL AND "cancelledAt" IS NULL
+        ORDER BY "tableNumber", id
+      `, [id])).rows as unknown as Array<{
         id: number; blackPlayerId: number | null; whitePlayerId: number | null
       }>;
       for (const game of games) {
         if (resolution === 'cancel' || game.blackPlayerId === null || game.whitePlayerId === null) {
-          this.db.prepare('DELETE FROM GameResource WHERE id = ?').run(game.id);
+          (await tx.db.query('DELETE FROM "GameResource" WHERE id = $1', [game.id]));
         } else {
-          this.finalizeGameInTransaction(game.id, '1/2-1/2', closedAt, false);
+          (await tx.finalizeGameInTransaction(game.id, '1/2-1/2', closedAt, false));
         }
       }
-      this.db.prepare(`
-        UPDATE ClubSessionResource SET active = 0, closedAt = ? WHERE id = ? AND active = 1
-      `).run(closedAt, id);
-      this.db.prepare(`
-        UPDATE CheckInResource
-        SET checkedOutAt = COALESCE(checkedOutAt, ?), gameId = NULL, placement = NULL, side = NULL
-        WHERE eventId = ?
-      `).run(closedAt, id);
-      const closed = this.listClubSessions().find((candidate) => candidate.id === id);
+      (await tx.db.query(`
+        UPDATE "ClubSessionResource" SET active = 0, "closedAt" = $1 WHERE id = $2 AND active = 1
+      `, [closedAt, id]));
+      (await tx.db.query(`
+        UPDATE "CheckInResource"
+        SET "checkedOutAt" = COALESCE("checkedOutAt", $1), "gameId" = NULL, placement = NULL, side = NULL
+        WHERE "eventId" = $2
+      `, [closedAt, id]));
+      const closed = (await tx.listClubSessions()).find((candidate) => candidate.id === id);
       if (!closed) throw new Error(`Club session ${id} disappeared after close.`);
-      this.db.exec('COMMIT');
+
       return closed;
-    } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      throw error;
-    }
+
+
+    });
   }
 
-  listPlayers(): PlayerResource[] {
-    this.assertRatingProjectionIntegrity();
-    return this.db.prepare(`
-      SELECT p.id, p.name, p.scanningIdentifier, COALESCE((
-        SELECT rating FROM RatingEventResource
-        WHERE playerId = p.id ORDER BY id DESC LIMIT 1
+  async listPlayers(): Promise<PlayerResource[]> {
+    (await this.assertRatingProjectionIntegrity());
+    return (await this.db.query(`
+      SELECT p.id, p.name, p."scanningIdentifier", COALESCE((
+        SELECT rating FROM "RatingEventResource"
+        WHERE "playerId" = p.id ORDER BY id DESC LIMIT 1
       ), 700) AS rating
-      FROM PlayerResource p ORDER BY p.id
-    `).all().map(playerRow);
+      FROM "PlayerResource" p ORDER BY p.id
+    `, [])).rows.map(playerRow);
   }
 
-  listSeatOptions(gameId: number) {
-    const game = this.getGame(gameId);
+  async listSeatOptions(gameId: number) {
+    const game = (await this.getGame(gameId));
     if (game.result !== null || game.cancelledAt !== null) {
       throw new ConflictError('Player options are available only for an ongoing game.');
     }
-    const activeGames = this.listGames().filter((candidate) => !candidate.result && !candidate.cancelledAt);
-    const attendance = this.listCheckIns(game.eventId ?? undefined);
+    const activeGames = (await this.listGames()).filter((candidate) => !candidate.result && !candidate.cancelledAt);
+    const attendance = (await this.listCheckIns(game.eventId ?? undefined));
     const checkedIn = new Set(attendance.filter((entry) => entry.checkedOutAt === null).map(({ playerId }) => playerId));
     const checkedOut = new Set(game.eventId === null ? []
       : attendance.filter((entry) => entry.checkedOutAt !== null).map(({ playerId }) => playerId));
     const cohorts = new Map(game.eventId === null ? []
-      : this.listPairingCohorts(game.eventId).map(({ playerId, cohort }) => [playerId, cohort]));
+      : (await this.listPairingCohorts(game.eventId)).map(({ playerId, cohort }) => [playerId, cohort]));
     const opponents = [game.blackPlayerId, game.whitePlayerId].filter((id): id is number => id !== null);
-    const placeholders = opponents.map(() => '?').join(', ');
-    const history = opponents.length === 0 ? [] : this.db.prepare(`
+    const placeholders = opponents.map((_, index) => `$${index + 1}`).join(', ');
+    const history = opponents.length === 0 ? [] : (await this.db.query(`
       WITH encounters AS (
-        SELECT blackPlayerId AS playerId, whitePlayerId AS opponentId,
+        SELECT "blackPlayerId" AS "playerId", "whitePlayerId" AS "opponentId",
           CASE WHEN result = '0-1' THEN 1 ELSE 0 END AS wins,
           CASE WHEN result = '1-0' THEN 1 ELSE 0 END AS losses,
           CASE WHEN result = '1/2-1/2' THEN 1 ELSE 0 END AS draws,
-          finishedAt
-        FROM GameResource
-        WHERE result IS NOT NULL AND cancelledAt IS NULL
-          AND whitePlayerId IN (${placeholders})
+          "finishedAt"
+        FROM "GameResource"
+        WHERE result IS NOT NULL AND "cancelledAt" IS NULL
+          AND "whitePlayerId" IN (${placeholders})
         UNION ALL
-        SELECT whitePlayerId AS playerId, blackPlayerId AS opponentId,
+        SELECT "whitePlayerId" AS "playerId", "blackPlayerId" AS "opponentId",
           CASE WHEN result = '1-0' THEN 1 ELSE 0 END AS wins,
           CASE WHEN result = '0-1' THEN 1 ELSE 0 END AS losses,
           CASE WHEN result = '1/2-1/2' THEN 1 ELSE 0 END AS draws,
-          finishedAt
-        FROM GameResource
-        WHERE result IS NOT NULL AND cancelledAt IS NULL
-          AND blackPlayerId IN (${placeholders})
+          "finishedAt"
+        FROM "GameResource"
+        WHERE result IS NOT NULL AND "cancelledAt" IS NULL
+          AND "blackPlayerId" IN (${placeholders})
       )
-      SELECT playerId, opponentId, SUM(wins) AS wins, SUM(losses) AS losses,
-        SUM(draws) AS draws, MAX(finishedAt) AS lastPlayedAt
-      FROM encounters GROUP BY playerId, opponentId
-    `).all(...opponents, ...opponents) as Array<{
+      SELECT "playerId", "opponentId", SUM(wins) AS wins, SUM(losses) AS losses,
+        SUM(draws) AS draws, MAX("finishedAt") AS "lastPlayedAt"
+      FROM encounters GROUP BY "playerId", "opponentId"
+    `, [...opponents])).rows as Array<{
       playerId: number; opponentId: number; wins: number; losses: number;
       draws: number; lastPlayedAt: string | null;
     }>;
     const matchups = new Map(history.map((record) => [`${record.playerId}:${record.opponentId}`, record]));
-    const latestResults = this.db.prepare(`
+    const latestResults = (await this.db.query(`
       WITH outcomes AS (
-        SELECT id AS gameId, blackPlayerId AS playerId, whitePlayerId AS opponentId,
+        SELECT id AS "gameId", "blackPlayerId" AS "playerId", "whitePlayerId" AS "opponentId",
           CASE result WHEN '0-1' THEN 'win' WHEN '1-0' THEN 'loss' ELSE 'draw' END AS outcome,
-          finishedAt
-        FROM GameResource WHERE result IS NOT NULL AND cancelledAt IS NULL
+          "finishedAt"
+        FROM "GameResource" WHERE result IS NOT NULL AND "cancelledAt" IS NULL
         UNION ALL
-        SELECT id AS gameId, whitePlayerId AS playerId, blackPlayerId AS opponentId,
+        SELECT id AS "gameId", "whitePlayerId" AS "playerId", "blackPlayerId" AS "opponentId",
           CASE result WHEN '1-0' THEN 'win' WHEN '0-1' THEN 'loss' ELSE 'draw' END AS outcome,
-          finishedAt
-        FROM GameResource WHERE result IS NOT NULL AND cancelledAt IS NULL
+          "finishedAt"
+        FROM "GameResource" WHERE result IS NOT NULL AND "cancelledAt" IS NULL
       ), ranked AS (
         SELECT *, ROW_NUMBER() OVER (
-          PARTITION BY playerId ORDER BY finishedAt DESC, gameId DESC
+          PARTITION BY "playerId" ORDER BY "finishedAt" DESC, "gameId" DESC
         ) AS position FROM outcomes
       )
-      SELECT r.playerId, r.opponentId, p.name AS opponentName, r.outcome, r.finishedAt
-      FROM ranked r JOIN PlayerResource p ON p.id = r.opponentId WHERE r.position = 1
-    `).all() as Array<{
+      SELECT r."playerId", r."opponentId", p.name AS "opponentName", r.outcome, r."finishedAt"
+      FROM ranked r JOIN "PlayerResource" p ON p.id = r."opponentId" WHERE r.position = 1
+    `, [])).rows as Array<{
       playerId: number; opponentId: number; opponentName: string;
       outcome: 'win' | 'loss' | 'draw'; finishedAt: string;
     }>;
     const lastResults = new Map(latestResults.map(({ playerId, ...result }) => [playerId, result]));
-    const players = this.listPlayers();
+    const players = (await this.listPlayers());
     const playersById = new Map(players.map((player) => [player.id, player]));
     return players.filter((player) => !checkedOut.has(player.id)).map((player) => {
       const assigned = activeGames.find((candidate) =>
@@ -535,14 +548,14 @@ export class ChessRepository {
     });
   }
 
-  getPlayer(id: number): PlayerResource {
-    const row = this.db.prepare(`
-      SELECT p.id, p.name, p.scanningIdentifier, p.rating AS cachedRating, COALESCE((
-        SELECT rating FROM RatingEventResource
-        WHERE playerId = p.id ORDER BY id DESC LIMIT 1
+  async getPlayer(id: number): Promise<PlayerResource> {
+    const row = (await this.db.query(`
+      SELECT p.id, p.name, p."scanningIdentifier", p.rating AS "cachedRating", COALESCE((
+        SELECT rating FROM "RatingEventResource"
+        WHERE "playerId" = p.id ORDER BY id DESC LIMIT 1
       ), 700) AS rating
-      FROM PlayerResource p WHERE p.id = ?
-    `).get(id) as unknown as (PlayerResource & { cachedRating: number }) | undefined;
+      FROM "PlayerResource" p WHERE p.id = $1
+    `, [id])).rows[0] as unknown as (PlayerResource & { cachedRating: number }) | undefined;
     if (!row) throw new NotFoundError(`Player ${id} was not found.`);
     if (row.cachedRating !== row.rating) {
       throw new Error(`Rating projection divergence for player ${id}: cache ${row.cachedRating}, ledger ${row.rating}.`);
@@ -555,31 +568,33 @@ export class ChessRepository {
     };
   }
 
-  getPlayerByScanningIdentifier(scanningIdentifier: string): PlayerResource {
+  async getPlayerByScanningIdentifier(scanningIdentifier: string): Promise<PlayerResource> {
     const identifier = validateScanningIdentifier(scanningIdentifier);
-    const row = this.db.prepare(`
+    const row = (await this.db.query(`
       SELECT id
-      FROM PlayerResource
-      WHERE scanningIdentifier = ?
-        OR (scanningIdentifier IS NULL AND CAST(id AS TEXT) = ?)
+      FROM "PlayerResource"
+      WHERE "scanningIdentifier" = $1
+        OR ("scanningIdentifier" IS NULL AND CAST(id AS TEXT) = $2)
       LIMIT 1
-    `).get(identifier, identifier) as { id: number } | undefined;
+    `, [identifier, identifier])).rows[0] as { id: number } | undefined;
     if (!row) {
       throw new NotFoundError(`No player is assigned to scanning identifier ${identifier}.`);
     }
-    return this.getPlayer(row.id);
+    return (await this.getPlayer(row.id));
   }
 
-  assignPlayerScanningIdentifier(
+  async assignPlayerScanningIdentifier(
     id: number,
     scanningIdentifier: string,
     transfer = false,
-  ): { player: PlayerResource; previousOwner: PlayerResource | null } {
+  ): Promise<{ player: PlayerResource; previousOwner: PlayerResource | null }> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     const identifier = validateScanningIdentifier(scanningIdentifier);
-    const player = this.getPlayer(id);
+    const player = (await tx.getPlayer(id));
     let previousOwner: PlayerResource | null = null;
     try {
-      previousOwner = this.getPlayerByScanningIdentifier(identifier);
+      previousOwner = (await tx.getPlayerByScanningIdentifier(identifier));
     } catch (error) {
       if (!(error instanceof NotFoundError)) throw error;
     }
@@ -592,43 +607,47 @@ export class ChessRepository {
     }
 
     const previousIdentifier = player.scanningIdentifier ?? String(player.id);
-    this.db.exec('BEGIN IMMEDIATE');
+
     try {
       if (previousOwner) {
         const temporaryIdentifier = `transfer:${crypto.randomUUID()}`;
-        this.db.prepare(`
-          UPDATE PlayerResource SET scanningIdentifier = ? WHERE id = ?
-        `).run(temporaryIdentifier, previousOwner.id);
-        this.db.prepare(`
-          UPDATE PlayerResource SET scanningIdentifier = ? WHERE id = ?
-        `).run(identifier, id);
-        this.db.prepare(`
-          UPDATE PlayerResource SET scanningIdentifier = ? WHERE id = ?
-        `).run(previousIdentifier, previousOwner.id);
+        (await tx.db.query(`
+          UPDATE "PlayerResource" SET "scanningIdentifier" = $1 WHERE id = $2
+        `, [temporaryIdentifier, previousOwner.id]));
+        (await tx.db.query(`
+          UPDATE "PlayerResource" SET "scanningIdentifier" = $1 WHERE id = $2
+        `, [identifier, id]));
+        (await tx.db.query(`
+          UPDATE "PlayerResource" SET "scanningIdentifier" = $1 WHERE id = $2
+        `, [previousIdentifier, previousOwner.id]));
       } else {
-        this.db.prepare(`
-          UPDATE PlayerResource SET scanningIdentifier = ? WHERE id = ?
-        `).run(identifier, id);
+        (await tx.db.query(`
+          UPDATE "PlayerResource" SET "scanningIdentifier" = $1 WHERE id = $2
+        `, [identifier, id]));
       }
-      const updated = this.getPlayer(id);
-      const updatedPreviousOwner = previousOwner ? this.getPlayer(previousOwner.id) : null;
-      this.db.exec('COMMIT');
+      const updated = (await tx.getPlayer(id));
+      const updatedPreviousOwner = previousOwner ? (await tx.getPlayer(previousOwner.id)) : null;
+
       return { player: updated, previousOwner: updatedPreviousOwner };
     } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      if (sqliteMessage(error).includes('UNIQUE constraint failed')) {
+
+      if (databaseError(error, '23505')) {
         throw new ConflictError('Scanning identifier is already assigned to another player.');
       }
       throw error;
     }
+
+    });
   }
 
-  clearPlayerScanningIdentifier(id: number): PlayerResource {
-    const player = this.getPlayer(id);
+  async clearPlayerScanningIdentifier(id: number): Promise<PlayerResource> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
+    const player = (await tx.getPlayer(id));
     if (player.scanningIdentifier === null) return player;
     let fallbackOwner: PlayerResource | null = null;
     try {
-      fallbackOwner = this.getPlayerByScanningIdentifier(String(id));
+      fallbackOwner = (await tx.getPlayerByScanningIdentifier(String(id)));
     } catch (error) {
       if (!(error instanceof NotFoundError)) throw error;
     }
@@ -637,25 +656,27 @@ export class ChessRepository {
         `Player ${id}'s fallback identifier is assigned to ${fallbackOwner.name}.`,
       );
     }
-    this.db.prepare(`
-      UPDATE PlayerResource SET scanningIdentifier = NULL WHERE id = ?
-    `).run(id);
-    return this.getPlayer(id);
+    (await tx.db.query(`
+      UPDATE "PlayerResource" SET "scanningIdentifier" = NULL WHERE id = $1
+    `, [id]));
+    return (await tx.getPlayer(id));
+
+    });
   }
 
-  assertRatingProjectionIntegrity(): void {
-    const divergent = this.db.prepare(`
-      SELECT p.id, p.rating AS cachedRating, COALESCE((
-        SELECT rating FROM RatingEventResource
-        WHERE playerId = p.id ORDER BY id DESC LIMIT 1
-      ), 700) AS ledgerRating
-      FROM PlayerResource p
+  async assertRatingProjectionIntegrity(): Promise<void> {
+    const divergent = (await this.db.query(`
+      SELECT p.id, p.rating AS "cachedRating", COALESCE((
+        SELECT rating FROM "RatingEventResource"
+        WHERE "playerId" = p.id ORDER BY id DESC LIMIT 1
+      ), 700) AS "ledgerRating"
+      FROM "PlayerResource" p
       WHERE p.rating <> COALESCE((
-        SELECT rating FROM RatingEventResource
-        WHERE playerId = p.id ORDER BY id DESC LIMIT 1
+        SELECT rating FROM "RatingEventResource"
+        WHERE "playerId" = p.id ORDER BY id DESC LIMIT 1
       ), 700)
       ORDER BY p.id LIMIT 1
-    `).get() as { id: number; cachedRating: number; ledgerRating: number } | undefined;
+    `, [])).rows[0] as { id: number; cachedRating: number; ledgerRating: number } | undefined;
     if (divergent) {
       throw new Error(
         `Rating projection divergence for player ${divergent.id}: `
@@ -664,53 +685,56 @@ export class ChessRepository {
     }
   }
 
-  private ensureBaseline(playerId: number, recordedAt = new Date().toISOString()): void {
-    this.db.prepare(`
-      INSERT INTO RatingEventResource(
-        playerId, previousRating, rating, delta, recordedAt, reason
+  private async ensureBaseline(playerId: number, recordedAt = new Date().toISOString()): Promise<void> {
+    (await this.db.query(`
+      INSERT INTO "RatingEventResource"(
+        "playerId", "previousRating", rating, delta, "recordedAt", reason
       )
-      SELECT ?, 700, 700, 0, ?, 'baseline'
-      WHERE NOT EXISTS (SELECT 1 FROM RatingEventResource WHERE playerId = ?)
-    `).run(playerId, recordedAt, playerId);
+      SELECT $1, 700, 700, 0, $2, 'baseline'
+      WHERE NOT EXISTS (SELECT 1 FROM "RatingEventResource" WHERE "playerId" = $3)
+    `, [playerId, recordedAt, playerId]));
   }
 
-  upsertPlayer(id: number, rawName: string): PlayerResource {
+  async upsertPlayer(id: number, rawName: string): Promise<PlayerResource> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     const name = validatePlayerInput(id, rawName);
-    const identifierOwner = this.db.prepare(`
-      SELECT id FROM PlayerResource WHERE scanningIdentifier = ?
-    `).get(String(id)) as { id: number } | undefined;
+    const identifierOwner = (await tx.db.query(`
+      SELECT id FROM "PlayerResource" WHERE "scanningIdentifier" = $1
+    `, [String(id)])).rows[0] as { id: number } | undefined;
     if (identifierOwner && identifierOwner.id !== id) {
       throw new ConflictError(`Player ID ${id} is already used as a scanning identifier.`);
     }
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.db.prepare(`
-        INSERT INTO PlayerResource(id, name) VALUES (?, ?)
+
+
+      (await tx.db.query(`
+        INSERT INTO "PlayerResource"(id, name) VALUES ($1, $2)
         ON CONFLICT(id) DO UPDATE SET name = excluded.name
-      `).run(id, name);
-      this.ensureBaseline(id);
-      const player = this.getPlayer(id);
-      this.db.exec('COMMIT');
+      `, [id, name]));
+      (await tx.ensureBaseline(id));
+      const player = (await tx.getPlayer(id));
+
       return player;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+
+
+    });
   }
 
-  createPlayer(rawName: string): PlayerResource {
+  async createPlayer(rawName: string): Promise<PlayerResource> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     const name = rawName.trim();
     if (!name || name.length > 80) throw new ValidationError('Player name must contain 1 to 80 characters.');
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+
+
       const used = new Set(
-        this.db.prepare('SELECT id FROM PlayerResource WHERE id BETWEEN 1000 AND 2000').all()
+        (await tx.db.query('SELECT id FROM "PlayerResource" WHERE id BETWEEN 1000 AND 2000', [])).rows
           .map((row) => (row as { id: number }).id),
       );
-      for (const { scanningIdentifier } of this.db.prepare(`
-        SELECT scanningIdentifier FROM PlayerResource
-        WHERE scanningIdentifier GLOB '[0-9]*'
-      `).all() as unknown as Array<{ scanningIdentifier: string }>) {
+      for (const { scanningIdentifier } of (await tx.db.query(`
+        SELECT "scanningIdentifier" FROM "PlayerResource"
+        WHERE "scanningIdentifier" ~ '^[0-9]'
+      `, [])).rows as unknown as Array<{ scanningIdentifier: string }>) {
         if (/^\d+$/.test(scanningIdentifier)) used.add(Number(scanningIdentifier));
       }
       const available = Array.from({ length: 1001 }, (_, index) => index + 1000)
@@ -719,132 +743,141 @@ export class ChessRepository {
         throw new ConflictError('No player IDs are available in the 1000–2000 range.');
       }
 
-      const index = this.randomIndex(available.length);
+      const index = (await tx.randomIndex(available.length));
       if (!Number.isInteger(index) || index < 0 || index >= available.length) {
         throw new Error('Random index source returned an out-of-range value.');
       }
       const id = available[index];
-      this.db.prepare('INSERT INTO PlayerResource(id, name) VALUES (?, ?)').run(id, name);
-      this.ensureBaseline(id);
-      this.db.exec('COMMIT');
+      (await tx.db.query('INSERT INTO "PlayerResource"(id, name) VALUES ($1, $2)', [id, name]));
+      (await tx.ensureBaseline(id));
+
       return { id, name, rating: INITIAL_RATING, scanningIdentifier: null };
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+
+
+    });
   }
 
-  updatePlayerName(id: number, rawName: string): PlayerResource {
+  async updatePlayerName(id: number, rawName: string): Promise<PlayerResource> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     const name = validatePlayerInput(id, rawName);
-    const player = this.getPlayer(id);
+    const player = (await tx.getPlayer(id));
     if (player.name === name) return player;
-    this.db.prepare('UPDATE PlayerResource SET name = ? WHERE id = ?').run(name, id);
+    (await tx.db.query('UPDATE "PlayerResource" SET name = $1 WHERE id = $2', [name, id]));
     return { ...player, name };
+
+    });
   }
 
-  deletePlayer(id: number): PlayerResource {
-    this.db.exec('BEGIN IMMEDIATE');
+  async deletePlayer(id: number): Promise<PlayerResource> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     try {
-      const player = this.getPlayer(id);
-      const gameReference = this.db.prepare(`
-        SELECT 1 FROM GameResource
-        WHERE blackPlayerId = ? OR whitePlayerId = ?
+      const player = (await tx.getPlayer(id));
+      const gameReference = (await tx.db.query(`
+        SELECT 1 FROM "GameResource"
+        WHERE "blackPlayerId" = $1 OR "whitePlayerId" = $2
         LIMIT 1
-      `).get(id, id);
-      const history = this.db.prepare(`
+      `, [id, id])).rows[0];
+      const history = (await tx.db.query(`
         SELECT COUNT(*) AS count,
                SUM(CASE WHEN reason = 'baseline' THEN 1 ELSE 0 END) AS baselines
-        FROM RatingEventResource WHERE playerId = ?
-      `).get(id) as { count: number; baselines: number };
+        FROM "RatingEventResource" WHERE "playerId" = $1
+      `, [id])).rows[0] as { count: number; baselines: number };
       if (gameReference || history.count !== 1 || history.baselines !== 1) {
         throw new ConflictError(
           `Player ${id} cannot be deleted because it has game references or non-baseline rating history.`,
         );
       }
-      this.db.prepare(`
-        DELETE FROM RatingEventResource WHERE playerId = ? AND reason = 'baseline'
-      `).run(id);
-      this.db.prepare('DELETE FROM PlayerResource WHERE id = ?').run(id);
-      this.db.exec('COMMIT');
+      (await tx.db.query(`
+        DELETE FROM "RatingEventResource" WHERE "playerId" = $1 AND reason = 'baseline'
+      `, [id]));
+      (await tx.db.query('DELETE FROM "PlayerResource" WHERE id = $1', [id]));
+
       return player;
     } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      if (sqliteMessage(error).includes('FOREIGN KEY')) {
+
+      if (databaseError(error, '23503')) {
         throw new ConflictError(
           `Player ${id} cannot be deleted while referenced by immutable game or rating history.`,
         );
       }
       throw error;
     }
+
+    });
   }
 
-  listGames(): GameResource[] {
-    return this.db.prepare(
-      `SELECT id, tableNumber, createdAt, blackPlayerId, whitePlayerId, finishedAt, result,
-              cancelledAt, cancellationReason, eventId, startedAt
-       FROM GameResource ORDER BY CASE WHEN result IS NULL AND cancelledAt IS NULL THEN 0 ELSE 1 END, tableNumber`,
-    ).all().map(gameRow);
+  async listGames(): Promise<GameResource[]> {
+    return (await this.db.query(`SELECT id, "tableNumber", "createdAt", "blackPlayerId", "whitePlayerId", "finishedAt", result,
+              "cancelledAt", "cancellationReason", "eventId", "startedAt"
+       FROM "GameResource" ORDER BY CASE WHEN result IS NULL AND "cancelledAt" IS NULL THEN 0 ELSE 1 END, "tableNumber"`, [])).rows.map(gameRow);
   }
 
-  listJoinedGames(
+  async listJoinedGames(
     result: 'ongoing' | 'finished' = 'ongoing',
     limit?: number,
     eventId?: number,
     gameId?: number,
-  ): JoinedChessGame[] {
-    this.assertRatingProjectionIntegrity();
+  ): Promise<JoinedChessGame[]> {
+    (await this.assertRatingProjectionIntegrity());
     const statusWhere = result === 'ongoing'
-      ? 'g.result IS NULL AND g.cancelledAt IS NULL'
-      : '(g.result IS NOT NULL OR g.cancelledAt IS NOT NULL)';
-    const where = `${statusWhere}${eventId === undefined ? '' : ' AND g.eventId = ?'}${gameId === undefined ? '' : ' AND g.id = ?'}`;
+      ? 'g.result IS NULL AND g."cancelledAt" IS NULL'
+      : '(g.result IS NOT NULL OR g."cancelledAt" IS NOT NULL)';
+    const conditions = [statusWhere];
+    const parameters: number[] = [];
+    if (eventId !== undefined) {
+      parameters.push(eventId);
+      conditions.push(`g."eventId" = $${parameters.length}`);
+    }
+    if (gameId !== undefined) {
+      parameters.push(gameId);
+      conditions.push(`g.id = $${parameters.length}`);
+    }
+    const where = conditions.join(' AND ');
     const order = result === 'ongoing'
-      ? 'g.tableNumber'
-      : 'COALESCE(g.cancelledAt, g.finishedAt, g.createdAt) DESC, g.id DESC';
-    const limitSql = limit === undefined ? '' : ' LIMIT ?';
-    const parameters = [
-      ...(eventId === undefined ? [] : [eventId]),
-      ...(gameId === undefined ? [] : [gameId]),
-      ...(limit === undefined ? [] : [limit]),
-    ];
-    return this.db.prepare(`
+      ? 'g."tableNumber"'
+      : 'COALESCE(g."cancelledAt", g."finishedAt", g."createdAt") DESC, g.id DESC';
+    const limitSql = limit === undefined ? '' : ` LIMIT $${parameters.push(limit)}`;
+    return (await this.db.query(`
       SELECT
-        g.id, g.tableNumber, g.createdAt, g.finishedAt, g.result,
-        g.cancelledAt, g.cancellationReason, g.eventId, g.startedAt,
-        g.blackPlayerId, g.whitePlayerId,
+        g.id, g."tableNumber", g."createdAt", g."finishedAt", g.result,
+        g."cancelledAt", g."cancellationReason", g."eventId", g."startedAt",
+        g."blackPlayerId", g."whitePlayerId",
         CASE
-          WHEN g.cancelledAt IS NOT NULL THEN 0
+          WHEN g."cancelledAt" IS NOT NULL THEN 0
           WHEN g.result IS NULL THEN 1
           WHEN NOT EXISTS (
-            SELECT 1 FROM GameResource AS later
-            WHERE later.cancelledAt IS NULL AND later.result IS NOT NULL
-              AND (later.whitePlayerId = g.whitePlayerId OR later.blackPlayerId = g.whitePlayerId)
-              AND (later.finishedAt > g.finishedAt OR (later.finishedAt = g.finishedAt AND later.id > g.id))
+            SELECT 1 FROM "GameResource" AS later
+            WHERE later."cancelledAt" IS NULL AND later.result IS NOT NULL
+              AND (later."whitePlayerId" = g."whitePlayerId" OR later."blackPlayerId" = g."whitePlayerId")
+              AND (later."finishedAt" > g."finishedAt" OR (later."finishedAt" = g."finishedAt" AND later.id > g.id))
           ) AND NOT EXISTS (
-            SELECT 1 FROM GameResource AS later
-            WHERE later.cancelledAt IS NULL AND later.result IS NOT NULL
-              AND (later.whitePlayerId = g.blackPlayerId OR later.blackPlayerId = g.blackPlayerId)
-              AND (later.finishedAt > g.finishedAt OR (later.finishedAt = g.finishedAt AND later.id > g.id))
+            SELECT 1 FROM "GameResource" AS later
+            WHERE later."cancelledAt" IS NULL AND later.result IS NOT NULL
+              AND (later."whitePlayerId" = g."blackPlayerId" OR later."blackPlayerId" = g."blackPlayerId")
+              AND (later."finishedAt" > g."finishedAt" OR (later."finishedAt" = g."finishedAt" AND later.id > g.id))
           ) THEN 1
           ELSE 0
-        END AS canCancel,
-        black.name AS blackPlayerName, black.rating AS blackPlayerRating,
-        white.name AS whitePlayerName, white.rating AS whitePlayerRating,
-        COALESCE(blackEvent.previousRating, black.rating) AS blackStartingRating,
-        COALESCE(whiteEvent.previousRating, white.rating) AS whiteStartingRating,
-        blackEvent.delta AS blackRatingDelta,
-        whiteEvent.delta AS whiteRatingDelta
-      FROM GameResource AS g
-      LEFT JOIN PlayerResource AS black ON black.id = g.blackPlayerId
-      LEFT JOIN PlayerResource AS white ON white.id = g.whitePlayerId
-      LEFT JOIN RatingEventResource AS blackEvent
-        ON blackEvent.gameId = g.id AND blackEvent.playerId = g.blackPlayerId
+        END AS "canCancel",
+        black.name AS "blackPlayerName", black.rating AS "blackPlayerRating",
+        white.name AS "whitePlayerName", white.rating AS "whitePlayerRating",
+        COALESCE(blackEvent."previousRating", black.rating) AS "blackStartingRating",
+        COALESCE(whiteEvent."previousRating", white.rating) AS "whiteStartingRating",
+        blackEvent.delta AS "blackRatingDelta",
+        whiteEvent.delta AS "whiteRatingDelta"
+      FROM "GameResource" AS g
+      LEFT JOIN "PlayerResource" AS black ON black.id = g."blackPlayerId"
+      LEFT JOIN "PlayerResource" AS white ON white.id = g."whitePlayerId"
+      LEFT JOIN "RatingEventResource" AS blackEvent
+        ON blackEvent."gameId" = g.id AND blackEvent."playerId" = g."blackPlayerId"
         AND blackEvent.reason = 'game'
-      LEFT JOIN RatingEventResource AS whiteEvent
-        ON whiteEvent.gameId = g.id AND whiteEvent.playerId = g.whitePlayerId
+      LEFT JOIN "RatingEventResource" AS whiteEvent
+        ON whiteEvent."gameId" = g.id AND whiteEvent."playerId" = g."whitePlayerId"
         AND whiteEvent.reason = 'game'
       WHERE ${where}
       ORDER BY ${order}${limitSql}
-    `).all(...parameters).map((row) => {
+    `, [...parameters])).rows.map((row) => {
       const value = row as unknown as GameResource & {
         blackPlayerName: string | null;
         blackPlayerRating: number | null;
@@ -889,135 +922,137 @@ export class ChessRepository {
     });
   }
 
-  getGame(id: number): GameResource {
-    const row = this.db.prepare(
-      `SELECT id, tableNumber, createdAt, blackPlayerId, whitePlayerId, finishedAt, result,
-              cancelledAt, cancellationReason, eventId, startedAt
-       FROM GameResource WHERE id = ?`,
-    ).get(id);
+  async getGame(id: number): Promise<GameResource> {
+    const row = (await this.db.query(`SELECT id, "tableNumber", "createdAt", "blackPlayerId", "whitePlayerId", "finishedAt", result,
+              "cancelledAt", "cancellationReason", "eventId", "startedAt"
+       FROM "GameResource" WHERE id = $1`, [id])).rows[0];
     if (!row) throw new NotFoundError(`Game ${id} was not found.`);
     return gameRow(row);
   }
 
-  createGame(blackPlayerId: number, whitePlayerId: number, eventId?: number | null): GameResource {
+  async createGame(blackPlayerId: number, whitePlayerId: number, eventId?: number | null): Promise<GameResource> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     if (blackPlayerId === whitePlayerId) {
       throw new ValidationError('Black and white players must differ.');
     }
-    this.db.exec('BEGIN IMMEDIATE');
+
     try {
-      const table = this.db.prepare(`
-        SELECT candidate AS tableNumber
+      const table = (await tx.db.query(`
+        SELECT candidate AS "tableNumber"
         FROM (
           SELECT 1 AS candidate
           UNION ALL
-          SELECT tableNumber + 1 FROM GameResource WHERE result IS NULL AND cancelledAt IS NULL
+          SELECT "tableNumber" + 1 FROM "GameResource" WHERE result IS NULL AND "cancelledAt" IS NULL
         )
         WHERE NOT EXISTS (
-          SELECT 1 FROM GameResource WHERE tableNumber = candidate AND result IS NULL AND cancelledAt IS NULL
+          SELECT 1 FROM "GameResource" WHERE "tableNumber" = candidate AND result IS NULL AND "cancelledAt" IS NULL
         )
         ORDER BY candidate
         LIMIT 1
-      `).get() as { tableNumber: number };
-      const resolvedEventId = this.resolveEventId(eventId);
+      `, [])).rows[0] as { tableNumber: number };
+      const resolvedEventId = (await tx.resolveEventId(eventId));
       if (resolvedEventId !== null) {
-        this.assertSessionAssignment(resolvedEventId, blackPlayerId);
-        this.assertSessionAssignment(resolvedEventId, whitePlayerId);
+        (await tx.assertSessionAssignment(resolvedEventId, blackPlayerId));
+        (await tx.assertSessionAssignment(resolvedEventId, whitePlayerId));
       }
-      const result = this.db.prepare(
-        `INSERT INTO GameResource(tableNumber, createdAt, blackPlayerId, whitePlayerId, eventId)
-         VALUES (?, ?, ?, ?, ?)`,
-      ).run(table.tableNumber, new Date().toISOString(), blackPlayerId, whitePlayerId, resolvedEventId);
-      const game = this.getGame(Number(result.lastInsertRowid));
+      const result = (await tx.db.query(`INSERT INTO "GameResource"("tableNumber", "createdAt", "blackPlayerId", "whitePlayerId", "eventId")
+         VALUES ($1, $2, $3, $4, $5) RETURNING id`, [table.tableNumber, new Date().toISOString(), blackPlayerId, whitePlayerId, resolvedEventId]));
+      const game = (await tx.getGame(Number(result.rows[0].id)));
       if (resolvedEventId !== null) {
         for (const [playerId, side] of [[blackPlayerId, 'black'], [whitePlayerId, 'white']] as const) {
-          this.ensureSessionPairingCohort(resolvedEventId, playerId);
-          this.recordCheckIn(resolvedEventId, playerId, game.createdAt, game.id, 'paired', side);
+          (await tx.ensureSessionPairingCohort(resolvedEventId, playerId));
+          (await tx.recordCheckIn(resolvedEventId, playerId, game.createdAt, game.id, 'paired', side));
         }
       }
-      this.db.exec('COMMIT');
+
       return game;
     } catch (error) {
-      this.db.exec('ROLLBACK');
-      if (sqliteMessage(error).includes('FOREIGN KEY')) {
+
+      if (databaseError(error, '23503')) {
         throw new NotFoundError('Both black and white players must exist.');
       }
-      if (sqliteMessage(error).includes('already belongs')) {
+      if (databaseError(error, '23505', 'ongoing_game_seats_pkey')) {
         throw new ConflictError('A player already belongs to an ongoing game.');
       }
       throw error;
     }
+
+    });
   }
 
-  createEmptyGame(
+  async createEmptyGame(
     now: () => string = () => new Date().toISOString(),
     eventId?: number | null,
-  ): JoinedChessGame {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+  ): Promise<JoinedChessGame> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
+
       const createdAt = now();
       if (typeof createdAt !== 'string' || Number.isNaN(Date.parse(createdAt))) {
         throw new Error('Clock source returned an invalid ISO timestamp.');
       }
-      const resolvedEventId = this.resolveEventId(eventId);
-      if (resolvedEventId !== null && !this.getClubSession(resolvedEventId).active) {
+      const resolvedEventId = (await tx.resolveEventId(eventId));
+      if (resolvedEventId !== null && !(await tx.getClubSession(resolvedEventId)).active) {
         throw new ConflictError('Cannot create a game in a closed Club Session.');
       }
-      const result = this.db.prepare(`
-        INSERT INTO GameResource(tableNumber, createdAt, blackPlayerId, whitePlayerId, eventId)
-        VALUES (?, ?, NULL, NULL, ?)
-      `).run(this.lowestAvailableTable(), createdAt, resolvedEventId);
-      const game = this.getJoinedGame(Number(result.lastInsertRowid));
-      this.db.exec('COMMIT');
+      const result = (await tx.db.query(`
+        INSERT INTO "GameResource"("tableNumber", "createdAt", "blackPlayerId", "whitePlayerId", "eventId")
+        VALUES ($1, $2, NULL, NULL, $3)
+       RETURNING id`, [await tx.lowestAvailableTable(), createdAt, resolvedEventId]));
+      const game = (await tx.getJoinedGame(Number(result.rows[0].id)));
+
       return game;
-    } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      throw error;
-    }
+
+
+    });
   }
 
-  checkInPlayer(
+  async checkInPlayer(
     player: Pick<PlayerResource, 'id' | 'name'>,
     rng: (maxExclusive: number) => number = randomInt,
     now: () => string = () => new Date().toISOString(),
     eventId?: number,
-  ): CheckInResult {
+  ): Promise<CheckInResult> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     const name = validatePlayerInput(player.id, player.name);
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+
+
       const checkedInAt = now();
       if (typeof checkedInAt !== 'string' || Number.isNaN(Date.parse(checkedInAt))) {
         throw new Error('Clock source returned an invalid ISO timestamp.');
       }
-      this.db.prepare(`
-        INSERT INTO PlayerResource(id, name) VALUES (?, ?)
+      (await tx.db.query(`
+        INSERT INTO "PlayerResource"(id, name) VALUES ($1, $2)
         ON CONFLICT(id) DO UPDATE SET name = excluded.name
-      `).run(player.id, name);
-      this.ensureBaseline(player.id, checkedInAt);
-      const activeEventId = this.resolveEventId(eventId);
+      `, [player.id, name]));
+      (await tx.ensureBaseline(player.id, checkedInAt));
+      const activeEventId = (await tx.resolveEventId(eventId));
       if (activeEventId !== null) {
-        if (!this.getClubSession(activeEventId).active) {
+        if (!(await tx.getClubSession(activeEventId)).active) {
           throw new ConflictError('Cannot check a player into a closed Club Session.');
         }
-        this.ensureSessionPairingCohort(activeEventId, player.id);
-        this.db.prepare(`
-          INSERT INTO CheckInResource(eventId, playerId, checkedInAt)
-          VALUES (?, ?, ?)
+        (await tx.ensureSessionPairingCohort(activeEventId, player.id));
+        (await tx.db.query(`
+          INSERT INTO "CheckInResource"("eventId", "playerId", "checkedInAt")
+          VALUES ($1, $2, $3)
           ON CONFLICT DO NOTHING
-        `).run(activeEventId, player.id, checkedInAt);
-        this.db.prepare(`
-          UPDATE CheckInResource
-          SET checkedInAt = CASE WHEN checkedOutAt IS NOT NULL THEN ? ELSE checkedInAt END,
-            checkedOutAt = NULL
-          WHERE eventId = ? AND playerId = ?
-        `).run(checkedInAt, activeEventId, player.id);
+         RETURNING id`, [activeEventId, player.id, checkedInAt]));
+        (await tx.db.query(`
+          UPDATE "CheckInResource"
+          SET "checkedInAt" = CASE WHEN "checkedOutAt" IS NOT NULL THEN $1 ELSE "checkedInAt" END,
+            "checkedOutAt" = NULL
+          WHERE "eventId" = $2 AND "playerId" = $3
+        `, [checkedInAt, activeEventId, player.id]));
       }
 
-      const existing = this.db.prepare(`
-        SELECT id, blackPlayerId, whitePlayerId, eventId
-        FROM GameResource
-        WHERE result IS NULL AND cancelledAt IS NULL AND (blackPlayerId = ? OR whitePlayerId = ?)
+      const existing = (await tx.db.query(`
+        SELECT id, "blackPlayerId", "whitePlayerId", "eventId"
+        FROM "GameResource"
+        WHERE result IS NULL AND "cancelledAt" IS NULL AND ("blackPlayerId" = $1 OR "whitePlayerId" = $2)
         LIMIT 1
-      `).get(player.id, player.id) as {
+      `, [player.id, player.id])).rows[0] as {
         id: number; blackPlayerId: number | null; whitePlayerId: number | null; eventId: number | null
       } | undefined;
       if (existing) {
@@ -1026,421 +1061,403 @@ export class ChessRepository {
           throw new ConflictError('This player already has an unfinished game in another session.');
         }
         if (existing.eventId === null && activeEventId !== null) {
-          this.db.prepare('UPDATE GameResource SET eventId = ? WHERE id = ?').run(activeEventId, existing.id);
+          (await tx.db.query('UPDATE "GameResource" SET "eventId" = $1 WHERE id = $2', [activeEventId, existing.id]));
         }
         const side: CheckInSide = existing.blackPlayerId === player.id ? 'black' : 'white';
-        const game = this.getJoinedGame(existing.id);
-        const checkIn = this.recordCheckIn(
+        const game = (await tx.getJoinedGame(existing.id));
+        const checkIn = (await tx.recordCheckIn(
           activeEventId, player.id, checkedInAt, game.id, 'already-checked-in', side,
-        );
-        this.db.exec('COMMIT');
+        ));
+
         return { status: 'already-checked-in', game, side, checkIn };
       }
 
       const waiting = activeEventId === null
-        ? this.db.prepare(`
-          SELECT id, blackPlayerId, whitePlayerId
-          FROM GameResource
-          WHERE result IS NULL AND cancelledAt IS NULL
-            AND startedAt IS NULL
-            AND eventId IS NULL
-            AND (blackPlayerId IS NULL) <> (whitePlayerId IS NULL)
-          ORDER BY createdAt ASC, id ASC
+        ? (await tx.db.query(`
+          SELECT id, "blackPlayerId", "whitePlayerId"
+          FROM "GameResource"
+          WHERE result IS NULL AND "cancelledAt" IS NULL
+            AND "startedAt" IS NULL
+            AND "eventId" IS NULL
+            AND ("blackPlayerId" IS NULL) <> ("whitePlayerId" IS NULL)
+          ORDER BY "createdAt" ASC, id ASC
           LIMIT 1
-        `).get()
-        : this.findClubSessionPairing(activeEventId, player.id, true);
+        `, [])).rows[0]
+        : (await tx.findClubSessionPairing(activeEventId, player.id, true));
       const typedWaiting = waiting as {
         id: number | null; blackPlayerId: number | null; whitePlayerId: number | null
       } | undefined;
       if (typedWaiting?.id === null && activeEventId !== null) {
         if (typedWaiting.whitePlayerId === null) throw new Error('Session pairing has no opponent.');
-        const created = this.createSessionPairing(activeEventId, player.id, typedWaiting.whitePlayerId, checkedInAt, rng);
-        const game = this.getJoinedGame(created.id);
+        const created = (await tx.createSessionPairing(activeEventId, player.id, typedWaiting.whitePlayerId, checkedInAt, rng));
+        const game = (await tx.getJoinedGame(created.id));
         const side: CheckInSide = game.blackPlayerId === player.id ? 'black' : 'white';
-        const checkIn = this.recordCheckIn(activeEventId, player.id, checkedInAt, game.id, 'paired', side);
-        this.db.exec('COMMIT');
+        const checkIn = (await tx.recordCheckIn(activeEventId, player.id, checkedInAt, game.id, 'paired', side));
+
         return { status: 'paired', game, side, checkIn };
       }
       if (typedWaiting && typedWaiting.id !== null) {
         const side: CheckInSide = typedWaiting.blackPlayerId === null ? 'black' : 'white';
-        this.db.prepare(
-          `UPDATE GameResource SET ${side === 'black' ? 'blackPlayerId' : 'whitePlayerId'} = ? WHERE id = ?`,
-        ).run(player.id, typedWaiting.id);
-        const game = this.getJoinedGame(typedWaiting.id);
-        const checkIn = this.recordCheckIn(
+        (await tx.db.query(`UPDATE "GameResource" SET ${side === 'black' ? '"blackPlayerId"' : '"whitePlayerId"'} = $1 WHERE id = $2`, [player.id, typedWaiting.id]));
+        const game = (await tx.getJoinedGame(typedWaiting.id));
+        const checkIn = (await tx.recordCheckIn(
           activeEventId, player.id, checkedInAt, game.id, 'paired', side,
-        );
-        this.db.prepare(`
-          UPDATE CheckInResource SET placement = 'paired'
-          WHERE gameId = ? AND checkedOutAt IS NULL
-        `).run(game.id);
-        this.db.exec('COMMIT');
+        ));
+        (await tx.db.query(`
+          UPDATE "CheckInResource" SET placement = 'paired'
+          WHERE "gameId" = $1 AND "checkedOutAt" IS NULL
+        `, [game.id]));
+
         return { status: 'paired', game, side, checkIn };
       }
 
-      const empty = this.db.prepare(`
+      const empty = (await tx.db.query(`
         SELECT id
-        FROM GameResource
-        WHERE result IS NULL AND cancelledAt IS NULL
-          AND startedAt IS NULL
-          AND (eventId IS ? OR (eventId IS NULL AND ? IS NOT NULL AND ? = 1))
-          AND blackPlayerId IS NULL AND whitePlayerId IS NULL
-        ORDER BY CASE WHEN eventId IS ? THEN 0 ELSE 1 END,
-          tableNumber ASC, createdAt ASC, id ASC
+        FROM "GameResource"
+        WHERE result IS NULL AND "cancelledAt" IS NULL
+          AND "startedAt" IS NULL
+          AND ("eventId" IS NOT DISTINCT FROM $1::integer OR ("eventId" IS NULL AND $2::integer IS NOT NULL AND $3 = 1))
+          AND "blackPlayerId" IS NULL AND "whitePlayerId" IS NULL
+        ORDER BY CASE WHEN "eventId" IS NOT DISTINCT FROM $4::integer THEN 0 ELSE 1 END,
+          "tableNumber" ASC, "createdAt" ASC, id ASC
         LIMIT 1
-      `).get(activeEventId, activeEventId, eventId === undefined ? 1 : 0, activeEventId) as { id: number } | undefined;
+      `, [activeEventId, activeEventId, eventId === undefined ? 1 : 0, activeEventId])).rows[0] as { id: number } | undefined;
       const sideIndex = rng(2);
       if (sideIndex !== 0 && sideIndex !== 1) {
         throw new Error('Random side source must return 0 or 1.');
       }
       const side: CheckInSide = sideIndex === 0 ? 'black' : 'white';
       if (empty) {
-        this.db.prepare(
-          `UPDATE GameResource
-           SET ${side === 'black' ? 'blackPlayerId' : 'whitePlayerId'} = ?,
-               eventId = COALESCE(eventId, ?)
-           WHERE id = ?`,
-        ).run(player.id, activeEventId, empty.id);
-        const game = this.getJoinedGame(empty.id);
-        const checkIn = this.recordCheckIn(
+        (await tx.db.query(`UPDATE "GameResource"
+           SET ${side === 'black' ? '"blackPlayerId"' : '"whitePlayerId"'} = $1,
+               "eventId" = COALESCE("eventId", $2)
+           WHERE id = $3`, [player.id, activeEventId, empty.id]));
+        const game = (await tx.getJoinedGame(empty.id));
+        const checkIn = (await tx.recordCheckIn(
           activeEventId, player.id, checkedInAt, game.id, 'waiting', side,
-        );
-        this.db.exec('COMMIT');
+        ));
+
         return { status: 'waiting', game, side, checkIn };
       }
 
-      const table = this.lowestAvailableTable();
+      const table = (await tx.lowestAvailableTable());
       const createdAt = now();
       if (typeof createdAt !== 'string' || Number.isNaN(Date.parse(createdAt))) {
         throw new Error('Clock source returned an invalid ISO timestamp.');
       }
-      const result = this.db.prepare(`
-        INSERT INTO GameResource(tableNumber, createdAt, blackPlayerId, whitePlayerId, eventId)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(
-        table,
-        createdAt,
-        side === 'black' ? player.id : null,
-        side === 'white' ? player.id : null,
-        activeEventId,
-      );
-      const game = this.getJoinedGame(Number(result.lastInsertRowid));
-      const checkIn = this.recordCheckIn(
+      const result = (await tx.db.query(`
+        INSERT INTO "GameResource"("tableNumber", "createdAt", "blackPlayerId", "whitePlayerId", "eventId")
+        VALUES ($1, $2, $3, $4, $5)
+       RETURNING id`, [table, createdAt, side === 'black' ? player.id : null, side === 'white' ? player.id : null, activeEventId]));
+      const game = (await tx.getJoinedGame(Number(result.rows[0].id)));
+      const checkIn = (await tx.recordCheckIn(
         activeEventId, player.id, checkedInAt, game.id, 'waiting', side,
-      );
-      this.db.exec('COMMIT');
+      ));
+
       return { status: 'waiting', game, side, checkIn };
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+
+
+    });
   }
 
-  checkOutPlayer(eventId: number, playerId: number, now = () => new Date().toISOString()): CheckIn {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      if (!this.getClubSession(eventId).active) throw new ConflictError('This Club Session is closed.');
-      const attendance = this.listCheckIns(eventId, playerId)[0];
-      if (!attendance) throw new NotFoundError('This player has not checked into this Club Session.');
+  async checkOutPlayer(eventId: number, playerId: number, now = () => new Date().toISOString()): Promise<CheckIn> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
+
+      if (!(await tx.getClubSession(eventId)).active) throw new ConflictError('This Club Session is closed.');
+      const attendance = (await tx.listCheckIns(eventId, playerId))[0];
+      if (!attendance) throw new NotFoundError('This player has not checked into tx Club Session.');
       if (attendance.checkedOutAt !== null) {
-        this.db.exec('COMMIT');
+
         return attendance;
       }
-      const game = this.db.prepare(`
-        SELECT * FROM GameResource
-        WHERE result IS NULL AND cancelledAt IS NULL AND (blackPlayerId = ? OR whitePlayerId = ?)
+      const game = (await tx.db.query(`
+        SELECT * FROM "GameResource"
+        WHERE result IS NULL AND "cancelledAt" IS NULL AND ("blackPlayerId" = $1 OR "whitePlayerId" = $2)
         LIMIT 1
-      `).get(playerId, playerId) as GameResource | undefined;
-      if (game?.startedAt) throw new ConflictError(`Finish or cancel Table ${game.tableNumber} before checking this player out.`);
+      `, [playerId, playerId])).rows[0] as GameResource | undefined;
+      if (game?.startedAt) throw new ConflictError(`Finish or cancel Table ${game.tableNumber} before checking tx player out.`);
       if (game?.eventId === eventId) {
-        const remaining = this.updateGameSeatInTransaction(
+        const remaining = (await tx.updateGameSeatInTransaction(
           game.id, game.blackPlayerId === playerId ? 'black' : 'white', null,
-        );
+        ));
         if (remaining.blackPlayerId === null && remaining.whitePlayerId === null) {
-          this.cancelGameInTransaction(game.id, null, now);
+          (await tx.cancelGameInTransaction(game.id, null, now));
         }
       }
       const checkedOutAt = now();
       if (typeof checkedOutAt !== 'string' || Number.isNaN(Date.parse(checkedOutAt))) {
         throw new Error('Clock source returned an invalid ISO timestamp.');
       }
-      this.db.prepare(`
-        UPDATE CheckInResource SET checkedOutAt = ?, gameId = NULL, placement = NULL, side = NULL
-        WHERE id = ?
-      `).run(checkedOutAt, attendance.id);
-      const checkedOut = this.getCheckIn(attendance.id);
-      this.db.exec('COMMIT');
+      (await tx.db.query(`
+        UPDATE "CheckInResource" SET "checkedOutAt" = $1, "gameId" = NULL, placement = NULL, side = NULL
+        WHERE id = $2
+      `, [checkedOutAt, attendance.id]));
+      const checkedOut = (await tx.getCheckIn(attendance.id));
+
       return checkedOut;
-    } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      throw error;
-    }
+
+
+    });
   }
 
-  private assertSessionAssignment(eventId: number, playerId: number): void {
-    if (!this.getClubSession(eventId).active) throw new ConflictError('This Club Session is closed.');
-    const attendance = this.listCheckIns(eventId, playerId)[0];
+  private async assertSessionAssignment(eventId: number, playerId: number): Promise<void> {
+    if (!(await this.getClubSession(eventId)).active) throw new ConflictError('This Club Session is closed.');
+    const attendance = (await this.listCheckIns(eventId, playerId))[0];
     if (attendance?.checkedOutAt != null) {
-      throw new ConflictError(`${this.getPlayer(playerId).name} is checked out of this Club Session. Check them in before assigning another game.`);
+      throw new ConflictError(`${(await this.getPlayer(playerId)).name} is checked out of this Club Session. Check them in before assigning another game.`);
     }
   }
 
-  private recordCheckIn(
+  private async recordCheckIn(
       eventId: number | null,
       playerId: number,
       checkedInAt: string,
       gameId: number,
       placement: CheckInResult['status'],
       side: CheckInSide,
-    ): CheckIn {
-      const existing = this.db.prepare(`
-        SELECT id FROM CheckInResource
-        WHERE playerId = ? AND (
-          (? IS NOT NULL AND eventId = ?)
-          OR (? IS NULL AND eventId IS NULL AND gameId = ?)
+    ): Promise<CheckIn> {
+      const existing = (await this.db.query(`
+        SELECT id FROM "CheckInResource"
+        WHERE "playerId" = $1 AND (
+          ($2::integer IS NOT NULL AND "eventId" = $3)
+          OR ($4::integer IS NULL AND "eventId" IS NULL AND "gameId" = $5)
         )
         ORDER BY id LIMIT 1
-      `).get(playerId, eventId, eventId, eventId, gameId) as { id: number } | undefined;
+      `, [playerId, eventId, eventId, eventId, gameId])).rows[0] as { id: number } | undefined;
       let id = existing?.id;
       if (id === undefined) {
-        const inserted = this.db.prepare(`
-          INSERT INTO CheckInResource(
-            eventId, playerId, checkedInAt, gameId, placement, side
-          ) VALUES (?, ?, ?, ?, ?, ?)
-        `).run(eventId, playerId, checkedInAt, gameId, placement, side);
-        id = Number(inserted.lastInsertRowid);
+        const inserted = (await this.db.query(`
+          INSERT INTO "CheckInResource"(
+            "eventId", "playerId", "checkedInAt", "gameId", placement, side
+          ) VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id`, [eventId, playerId, checkedInAt, gameId, placement, side]));
+        id = Number(inserted.rows[0].id);
       } else {
-        this.db.prepare(`
-          UPDATE CheckInResource
-          SET gameId = ?,
-              placement = CASE WHEN gameId = ? THEN COALESCE(placement, ?) ELSE ? END,
-              side = ?
-          WHERE id = ?
-        `).run(gameId, gameId, placement, placement, side, id);
+        (await this.db.query(`
+          UPDATE "CheckInResource"
+          SET "gameId" = $1,
+              placement = CASE WHEN "gameId" = $2 THEN COALESCE(placement, $3) ELSE $4 END,
+              side = $5
+          WHERE id = $6
+        `, [gameId, gameId, placement, placement, side, id]));
       }
-      return this.getCheckIn(id);
+      return (await this.getCheckIn(id));
   }
 
-  private ensureSessionPairingCohort(eventId: number, playerId: number): void {
-    ensurePairingCohort(this.db, eventId, this.getPlayer(playerId));
+  private async ensureSessionPairingCohort(eventId: number, playerId: number): Promise<void> {
+    (await ensurePairingCohort(this.db, eventId, (await this.getPlayer(playerId))));
   }
 
-  private findClubSessionPairing(
+  private async findClubSessionPairing(
     eventId: number,
     playerId: number,
     includeAvailable = false,
-  ): { id: number | null; blackPlayerId: number | null; whitePlayerId: number | null } | undefined {
-    return this.db.prepare(`
+  ): Promise<{ id: number | null; blackPlayerId: number | null; whitePlayerId: number | null } | undefined> {
+    return (await this.db.query(`
       WITH completed AS (
-        SELECT blackPlayerId, whitePlayerId, result
-        FROM GameResource
-        WHERE eventId = ? AND result IS NOT NULL AND cancelledAt IS NULL
+        SELECT "blackPlayerId", "whitePlayerId", result
+        FROM "GameResource"
+        WHERE "eventId" = $1 AND result IS NOT NULL AND "cancelledAt" IS NULL
       ),
       records AS (
-        SELECT p.playerId,
-          COUNT(c.result) AS gamesPlayed,
+        SELECT p."playerId",
+          COUNT(c.result) AS "gamesPlayed",
           COALESCE(SUM(CASE
-            WHEN c.blackPlayerId = p.playerId AND c.result = '0-1' THEN 1
-            WHEN c.whitePlayerId = p.playerId AND c.result = '1-0' THEN 1
-            WHEN c.blackPlayerId = p.playerId AND c.result = '1-0' THEN -1
-            WHEN c.whitePlayerId = p.playerId AND c.result = '0-1' THEN -1
+            WHEN c."blackPlayerId" = p."playerId" AND c.result = '0-1' THEN 1
+            WHEN c."whitePlayerId" = p."playerId" AND c.result = '1-0' THEN 1
+            WHEN c."blackPlayerId" = p."playerId" AND c.result = '1-0' THEN -1
+            WHEN c."whitePlayerId" = p."playerId" AND c.result = '0-1' THEN -1
             ELSE 0
           END), 0) AS score
-        FROM PairingCohortResource AS p
+        FROM "PairingCohortResource" AS p
         LEFT JOIN completed AS c
-          ON c.blackPlayerId = p.playerId OR c.whitePlayerId = p.playerId
-        WHERE p.eventId = ?
-        GROUP BY p.playerId
+          ON c."blackPlayerId" = p."playerId" OR c."whitePlayerId" = p."playerId"
+        WHERE p."eventId" = $2
+        GROUP BY p."playerId"
       ),
       candidates AS (
-        SELECT g.id, g.blackPlayerId, g.whitePlayerId, g.createdAt,
-          CASE WHEN g.blackPlayerId IS NULL THEN g.whitePlayerId ELSE g.blackPlayerId END AS opponentId
-        FROM GameResource AS g
-        WHERE g.eventId = ?
-          AND g.result IS NULL AND g.cancelledAt IS NULL AND g.startedAt IS NULL
-          AND (g.blackPlayerId IS NULL) <> (g.whitePlayerId IS NULL)
+        SELECT g.id, g."blackPlayerId", g."whitePlayerId", g."createdAt",
+          CASE WHEN g."blackPlayerId" IS NULL THEN g."whitePlayerId" ELSE g."blackPlayerId" END AS "opponentId"
+        FROM "GameResource" AS g
+        WHERE g."eventId" = $3
+          AND g.result IS NULL AND g."cancelledAt" IS NULL AND g."startedAt" IS NULL
+          AND (g."blackPlayerId" IS NULL) <> (g."whitePlayerId" IS NULL)
         UNION ALL
-        SELECT NULL, NULL, attendance.playerId, attendance.checkedInAt, attendance.playerId
-        FROM CheckInResource AS attendance
-        WHERE attendance.eventId = ? AND attendance.checkedOutAt IS NULL
-          AND attendance.playerId <> ? AND ? = 1
+        SELECT NULL, NULL, attendance."playerId", attendance."checkedInAt", attendance."playerId"
+        FROM "CheckInResource" AS attendance
+        WHERE attendance."eventId" = $4 AND attendance."checkedOutAt" IS NULL
+          AND attendance."playerId" <> $5 AND $6 = 1
           AND NOT EXISTS (
-            SELECT 1 FROM GameResource AS busy
-            WHERE busy.result IS NULL AND busy.cancelledAt IS NULL
-              AND (busy.blackPlayerId = attendance.playerId OR busy.whitePlayerId = attendance.playerId)
+            SELECT 1 FROM "GameResource" AS busy
+            WHERE busy.result IS NULL AND busy."cancelledAt" IS NULL
+              AND (busy."blackPlayerId" = attendance."playerId" OR busy."whitePlayerId" = attendance."playerId")
           )
       )
-      SELECT candidate.id, candidate.blackPlayerId, candidate.whitePlayerId
+      SELECT candidate.id, candidate."blackPlayerId", candidate."whitePlayerId"
       FROM candidates AS candidate
-      INNER JOIN PairingCohortResource AS incomingCohort
-        ON incomingCohort.eventId = ? AND incomingCohort.playerId = ?
-      INNER JOIN PairingCohortResource AS opponentCohort
-        ON opponentCohort.eventId = incomingCohort.eventId
-        AND opponentCohort.playerId = candidate.opponentId
+      INNER JOIN "PairingCohortResource" AS incomingCohort
+        ON incomingCohort."eventId" = $7 AND incomingCohort."playerId" = $8
+      INNER JOIN "PairingCohortResource" AS opponentCohort
+        ON opponentCohort."eventId" = incomingCohort."eventId"
+        AND opponentCohort."playerId" = candidate."opponentId"
         AND opponentCohort.cohort = incomingCohort.cohort
-      INNER JOIN records AS incomingRecord ON incomingRecord.playerId = ?
-      INNER JOIN records AS opponentRecord ON opponentRecord.playerId = candidate.opponentId
-      INNER JOIN CheckInResource AS opponentAttendance
-        ON opponentAttendance.eventId = ? AND opponentAttendance.playerId = candidate.opponentId
-        AND opponentAttendance.checkedOutAt IS NULL
+      INNER JOIN records AS incomingRecord ON incomingRecord."playerId" = $9
+      INNER JOIN records AS opponentRecord ON opponentRecord."playerId" = candidate."opponentId"
+      INNER JOIN "CheckInResource" AS opponentAttendance
+        ON opponentAttendance."eventId" = $10 AND opponentAttendance."playerId" = candidate."opponentId"
+        AND opponentAttendance."checkedOutAt" IS NULL
       WHERE NOT EXISTS (
         SELECT 1 FROM completed AS prior
-        WHERE (prior.blackPlayerId = ? AND prior.whitePlayerId = candidate.opponentId)
-           OR (prior.whitePlayerId = ? AND prior.blackPlayerId = candidate.opponentId)
+        WHERE (prior."blackPlayerId" = $11 AND prior."whitePlayerId" = candidate."opponentId")
+           OR (prior."whitePlayerId" = $12 AND prior."blackPlayerId" = candidate."opponentId")
       )
       ORDER BY CASE WHEN candidate.id IS NULL THEN 1 ELSE 0 END, CASE
-        WHEN incomingRecord.gamesPlayed = 0 THEN 0
+        WHEN incomingRecord."gamesPlayed" = 0 THEN 0
         WHEN SIGN(incomingRecord.score) = SIGN(opponentRecord.score) THEN 0
         ELSE 1
       END,
-      candidate.createdAt ASC, candidate.id ASC, candidate.opponentId ASC
+      candidate."createdAt" ASC, candidate.id ASC, candidate."opponentId" ASC
       LIMIT 1
-    `).get(
-      eventId,
-      eventId,
-      eventId,
-      eventId,
-      playerId,
-      includeAvailable ? 1 : 0,
-      eventId,
-      playerId,
-      playerId,
-      eventId,
-      playerId,
-      playerId,
-    ) as {
+    `, [eventId, eventId, eventId, eventId, playerId, includeAvailable ? 1 : 0, eventId, playerId, playerId, eventId, playerId, playerId])).rows[0] as {
       id: number | null;
       blackPlayerId: number | null;
       whitePlayerId: number | null;
     } | undefined;
   }
 
-  private createSessionPairing(
+  private async createSessionPairing(
     eventId: number, playerId: number, opponentId: number, createdAt: string, rng = randomInt,
-  ): GameResource {
-    this.assertSessionAssignment(eventId, playerId);
-    this.assertSessionAssignment(eventId, opponentId);
+  ): Promise<GameResource> {
+    (await this.assertSessionAssignment(eventId, playerId));
+    (await this.assertSessionAssignment(eventId, opponentId));
     const side = rng(2);
     if (side !== 0 && side !== 1) throw new Error('Random side source must return 0 or 1.');
     const blackPlayerId = side === 0 ? playerId : opponentId;
     const whitePlayerId = side === 0 ? opponentId : playerId;
-    const inserted = this.db.prepare(`
-      INSERT INTO GameResource(tableNumber, createdAt, blackPlayerId, whitePlayerId, eventId)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(this.lowestAvailableTable(), createdAt, blackPlayerId, whitePlayerId, eventId);
-    const gameId = Number(inserted.lastInsertRowid);
-    this.recordCheckIn(eventId, blackPlayerId, createdAt, gameId, 'paired', 'black');
-    this.recordCheckIn(eventId, whitePlayerId, createdAt, gameId, 'paired', 'white');
-    return this.getGame(gameId);
+    const inserted = (await this.db.query(`
+      INSERT INTO "GameResource"("tableNumber", "createdAt", "blackPlayerId", "whitePlayerId", "eventId")
+      VALUES ($1, $2, $3, $4, $5)
+     RETURNING id`, [(await this.lowestAvailableTable()), createdAt, blackPlayerId, whitePlayerId, eventId]));
+    const gameId = Number(inserted.rows[0].id);
+    (await this.recordCheckIn(eventId, blackPlayerId, createdAt, gameId, 'paired', 'black'));
+    (await this.recordCheckIn(eventId, whitePlayerId, createdAt, gameId, 'paired', 'white'));
+    return (await this.getGame(gameId));
   }
 
-  private pairAvailableSessionPlayers(eventId: number): void {
-    if (!this.getClubSession(eventId).active) return;
-    const available = this.db.prepare(`
-      SELECT attendance.playerId FROM CheckInResource AS attendance
-      WHERE attendance.eventId = ? AND attendance.checkedOutAt IS NULL
+  private async pairAvailableSessionPlayers(eventId: number): Promise<void> {
+    if (!(await this.getClubSession(eventId)).active) return;
+    const available = (await this.db.query(`
+      SELECT attendance."playerId" FROM "CheckInResource" AS attendance
+      WHERE attendance."eventId" = $1 AND attendance."checkedOutAt" IS NULL
         AND NOT EXISTS (
-          SELECT 1 FROM GameResource AS game WHERE game.result IS NULL AND game.cancelledAt IS NULL
-            AND (game.blackPlayerId = attendance.playerId OR game.whitePlayerId = attendance.playerId)
+          SELECT 1 FROM "GameResource" AS game WHERE game.result IS NULL AND game."cancelledAt" IS NULL
+            AND (game."blackPlayerId" = attendance."playerId" OR game."whitePlayerId" = attendance."playerId")
         )
-      ORDER BY attendance.checkedInAt, attendance.id
-    `).all(eventId) as Array<{ playerId: number }>;
+      ORDER BY attendance."checkedInAt", attendance.id
+    `, [eventId])).rows as Array<{ playerId: number }>;
     for (const { playerId } of available) {
-      if (this.db.prepare(`
-        SELECT 1 FROM GameResource WHERE result IS NULL AND cancelledAt IS NULL
-          AND (blackPlayerId = ? OR whitePlayerId = ?)
-      `).get(playerId, playerId)) continue;
-      const candidate = this.findClubSessionPairing(eventId, playerId, true);
+      if ((await this.db.query(`
+        SELECT 1 FROM "GameResource" WHERE result IS NULL AND "cancelledAt" IS NULL
+          AND ("blackPlayerId" = $1 OR "whitePlayerId" = $2)
+      `, [playerId, playerId])).rows[0]) continue;
+      const candidate = (await this.findClubSessionPairing(eventId, playerId, true));
       if (!candidate) continue;
       const side: CheckInSide = candidate.blackPlayerId === null ? 'black' : 'white';
       if (candidate.id !== null) {
-        this.updateGameSeatInTransaction(candidate.id, side, playerId);
+        (await this.updateGameSeatInTransaction(candidate.id, side, playerId));
       } else {
         const opponentId = candidate.whitePlayerId;
         if (opponentId === null) throw new Error('Automatic pairing has no opponent.');
-        this.createSessionPairing(eventId, playerId, opponentId, new Date().toISOString());
+        (await this.createSessionPairing(eventId, playerId, opponentId, new Date().toISOString()));
       }
     }
   }
 
-  private lowestAvailableTable(): number {
-    const row = this.db.prepare(`
-      SELECT candidate AS tableNumber
+  private async lowestAvailableTable(): Promise<number> {
+    const row = (await this.db.query(`
+      SELECT candidate AS "tableNumber"
       FROM (
         SELECT 1 AS candidate
         UNION ALL
-        SELECT tableNumber + 1 FROM GameResource WHERE result IS NULL AND cancelledAt IS NULL
+        SELECT "tableNumber" + 1 FROM "GameResource" WHERE result IS NULL AND "cancelledAt" IS NULL
       )
       WHERE NOT EXISTS (
-        SELECT 1 FROM GameResource WHERE tableNumber = candidate AND result IS NULL AND cancelledAt IS NULL
+        SELECT 1 FROM "GameResource" WHERE "tableNumber" = candidate AND result IS NULL AND "cancelledAt" IS NULL
       )
       ORDER BY candidate
       LIMIT 1
-    `).get() as { tableNumber: number };
+    `, [])).rows[0] as { tableNumber: number };
     return row.tableNumber;
   }
 
-  private resolveEventId(eventId: number | null | undefined): number | null {
+  private async resolveEventId(eventId: number | null | undefined): Promise<number | null> {
     if (eventId === null) return null;
     if (eventId !== undefined) {
-      const exists = this.db.prepare(`
-        SELECT 1 FROM ClubSessionResource
-        WHERE id = ? AND type = 'club-session' AND deletedAt IS NULL
-      `).get(eventId);
+      const exists = (await this.db.query(`
+        SELECT 1 FROM "ClubSessionResource"
+        WHERE id = $1 AND type = 'club-session' AND "deletedAt" IS NULL
+      `, [eventId])).rows[0];
       if (!exists) throw new NotFoundError(`Club session ${eventId} was not found.`);
       return eventId;
     }
-    const active = this.db.prepare(`
-      SELECT id FROM ClubSessionResource
-      WHERE type = 'club-session' AND active = 1 AND deletedAt IS NULL
-    `).get() as { id: number } | undefined;
+    const active = (await this.db.query(`
+      SELECT id FROM "ClubSessionResource"
+      WHERE type = 'club-session' AND active = 1 AND "deletedAt" IS NULL
+    `, [])).rows[0] as { id: number } | undefined;
     return active?.id ?? null;
   }
 
-  private getJoinedGame(id: number): JoinedChessGame {
-    const game = this.listJoinedGames('ongoing').find((candidate) => candidate.id === id);
+  private async getJoinedGame(id: number): Promise<JoinedChessGame> {
+    const game = (await this.listJoinedGames('ongoing')).find((candidate) => candidate.id === id);
     if (!game) throw new Error(`Game ${id} disappeared during check-in.`);
     return game;
   }
 
-  getGameDetails(id: number): JoinedChessGame {
-    const game = this.getGame(id);
-    const joined = this.listJoinedGames(
+  async getGameDetails(id: number): Promise<JoinedChessGame> {
+    const game = (await this.getGame(id));
+    const joined = (await this.listJoinedGames(
       game.result !== null || game.cancelledAt !== null ? 'finished' : 'ongoing',
       undefined, undefined, id,
-    )[0];
+    ))[0];
     if (!joined) throw new NotFoundError(`Game ${id} was not found.`);
     return joined;
   }
 
-  deleteGame(id: number, overrideStarted = false): GameResource {
-    return this.cancelGame(id, undefined, undefined, overrideStarted);
+  async deleteGame(id: number, overrideStarted = false): Promise<GameResource> {
+    return (await this.cancelGame(id, undefined, undefined, overrideStarted));
   }
 
-  updateGameSeat(id: number, side: CheckInSide, playerId: number | null, overrideStarted = false): GameResource {
+  async updateGameSeat(id: number, side: CheckInSide, playerId: number | null, overrideStarted = false): Promise<GameResource> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     if (side !== 'black' && side !== 'white') throw new ValidationError('Side must be black or white.');
     if (playerId !== null && (!Number.isInteger(playerId) || playerId < 1000 || playerId > 2000)) {
-      throw new ValidationError('playerId must be null or an integer between 1000 and 2000.');
+      throw new ValidationError('"playerId" must be null or an integer between 1000 and 2000.');
     }
-    this.db.exec('BEGIN IMMEDIATE');
+
     try {
-      const updated = this.updateGameSeatInTransaction(id, side, playerId, overrideStarted);
-      this.db.exec('COMMIT');
+      const updated = (await tx.updateGameSeatInTransaction(id, side, playerId, overrideStarted));
+
       return updated;
     } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      if (sqliteMessage(error).includes('already belongs')) {
+
+      if (databaseError(error, '23505', 'ongoing_game_seats_pkey')) {
         throw new ConflictError('Replacement player already belongs to another ongoing game.');
       }
       throw error;
     }
+
+    });
   }
 
-  updateGameResource(
+  async updateGameResource(
     id: number,
     update: GameResourceUpdate,
     now = () => new Date().toISOString(),
-  ): GameResource {
+  ): Promise<GameResource> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     const cancellationReason = update.cancellationReason?.trim() || null;
     if (cancellationReason && cancellationReason.length > 500) {
       throw new ValidationError('Cancellation reason must be at most 500 characters.');
@@ -1448,35 +1465,35 @@ export class ChessRepository {
     if (update.swapSides && (update.blackPlayerId !== undefined || update.whitePlayerId !== undefined)) {
       throw new ValidationError('Switching sides cannot be combined with replacement seat assignments.');
     }
-    this.db.exec('BEGIN IMMEDIATE');
+
     try {
       if (update.swapSides) {
-        const game = this.getGame(id);
+        const game = (await tx.getGame(id));
         if (game.result !== null || game.cancelledAt !== null) {
           throw new ConflictError('Only a non-cancelled unfinished game can switch sides.');
         }
         if (game.blackPlayerId === null && game.whitePlayerId === null) {
           throw new ConflictError('At least one player must be seated before switching sides.');
         }
-        this.assertStartedConsent(game, update.overrideStarted ?? false);
-        if (game.eventId !== null && !this.getClubSession(game.eventId).active) {
+        tx.assertStartedConsent(game, update.overrideStarted ?? false);
+        if (game.eventId !== null && !(await tx.getClubSession(game.eventId)).active) {
           throw new ConflictError('Cannot switch sides in a closed Club Session.');
         }
-        this.db.prepare(`
-          UPDATE GameResource SET blackPlayerId = whitePlayerId, whitePlayerId = blackPlayerId WHERE id = ?
-        `).run(id);
-        this.db.prepare(`
-          UPDATE CheckInResource SET side = CASE WHEN playerId = ? THEN 'white' ELSE 'black' END
-          WHERE gameId = ? AND playerId IN (?, ?)
-        `).run(game.blackPlayerId, id, game.blackPlayerId, game.whitePlayerId);
+        (await tx.db.query(`
+          UPDATE "GameResource" SET "blackPlayerId" = "whitePlayerId", "whitePlayerId" = "blackPlayerId" WHERE id = $1
+        `, [id]));
+        (await tx.db.query(`
+          UPDATE "CheckInResource" SET side = CASE WHEN "playerId" = $1 THEN 'white' ELSE 'black' END
+          WHERE "gameId" = $2 AND "playerId" IN ($3, $4)
+        `, [game.blackPlayerId, id, game.blackPlayerId, game.whitePlayerId]));
       }
       if (update.blackPlayerId !== undefined) {
-        this.updateGameSeatInTransaction(id, 'black', update.blackPlayerId, update.overrideStarted);
+        (await tx.updateGameSeatInTransaction(id, 'black', update.blackPlayerId, update.overrideStarted));
       }
       if (update.whitePlayerId !== undefined) {
-        this.updateGameSeatInTransaction(id, 'white', update.whitePlayerId, update.overrideStarted);
+        (await tx.updateGameSeatInTransaction(id, 'white', update.whitePlayerId, update.overrideStarted));
       }
-      let game = this.getGame(id);
+      let game = (await tx.getGame(id));
       if (update.start !== undefined) {
         if (game.result || game.cancelledAt) {
           throw new ConflictError('Only a non-cancelled unfinished game can change between Paired and Playing.');
@@ -1485,15 +1502,15 @@ export class ChessRepository {
           throw new ConflictError('Both seats must be occupied in an unfinished game before starting.');
         }
         if (!update.start) {
-          this.db.prepare('UPDATE GameResource SET startedAt = NULL WHERE id = ?').run(id);
-          game = this.getGame(id);
+          (await tx.db.query('UPDATE "GameResource" SET "startedAt" = NULL WHERE id = $1', [id]));
+          game = (await tx.getGame(id));
         } else if (!game.startedAt) {
           const startedAt = now();
           if (typeof startedAt !== 'string' || Number.isNaN(Date.parse(startedAt))) {
             throw new Error('Clock source returned an invalid ISO timestamp.');
           }
-          this.db.prepare('UPDATE GameResource SET startedAt = ? WHERE id = ?').run(startedAt, id);
-          game = this.getGame(id);
+          (await tx.db.query('UPDATE "GameResource" SET "startedAt" = $1 WHERE id = $2', [startedAt, id]));
+          game = (await tx.getGame(id));
         }
       }
       if (update.result !== undefined) {
@@ -1501,29 +1518,31 @@ export class ChessRepository {
         if (typeof finishedAt !== 'string' || Number.isNaN(Date.parse(finishedAt))) {
           throw new Error('Clock source returned an invalid ISO timestamp.');
         }
-        game = this.finalizeGameInTransaction(id, update.result, finishedAt);
+        game = (await tx.finalizeGameInTransaction(id, update.result, finishedAt));
       }
       if (update.cancel) {
-        game = this.cancelGameInTransaction(id, cancellationReason, now, update.overrideStarted);
+        game = (await tx.cancelGameInTransaction(id, cancellationReason, now, update.overrideStarted));
       }
-      this.db.exec('COMMIT');
+
       return game;
     } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      if (sqliteMessage(error).includes('already belongs')) {
+
+      if (databaseError(error, '23505', 'ongoing_game_seats_pkey')) {
         throw new ConflictError('Replacement player already belongs to another ongoing game.');
       }
       throw error;
     }
+
+    });
   }
 
-  private updateGameSeatInTransaction(
+  private async updateGameSeatInTransaction(
     id: number,
     side: CheckInSide,
     playerId: number | null,
     overrideStarted = false,
-  ): GameResource {
-    const game = this.getGame(id);
+  ): Promise<GameResource> {
+    const game = (await this.getGame(id));
     if (game.result !== null || game.cancelledAt !== null) {
       throw new ConflictError('Only a non-cancelled unfinished game can have a seat changed.');
     }
@@ -1533,65 +1552,64 @@ export class ChessRepository {
     this.assertStartedConsent(game, overrideStarted);
     let sourceId: number | null = null;
     if (playerId !== null) {
-      this.getPlayer(playerId);
+      (await this.getPlayer(playerId));
       if (playerId === opponentId) throw new ValidationError('A player cannot occupy both seats.');
-      if (game.eventId !== null) this.assertSessionAssignment(game.eventId, playerId);
-      if (game.eventId !== null && !this.getClubSession(game.eventId).active) {
+      if (game.eventId !== null) (await this.assertSessionAssignment(game.eventId, playerId));
+      if (game.eventId !== null && !(await this.getClubSession(game.eventId)).active) {
         throw new ConflictError('Cannot check a player into a closed Club Session.');
       }
-      const existing = this.db.prepare(`
-        SELECT * FROM GameResource
-        WHERE result IS NULL AND cancelledAt IS NULL
-          AND (blackPlayerId = ? OR whitePlayerId = ?)
+      const existing = (await this.db.query(`
+        SELECT * FROM "GameResource"
+        WHERE result IS NULL AND "cancelledAt" IS NULL
+          AND ("blackPlayerId" = $1 OR "whitePlayerId" = $2)
         LIMIT 1
-      `).get(playerId, playerId) as GameResource | undefined;
+      `, [playerId, playerId])).rows[0] as GameResource | undefined;
       if (existing && existing.id !== game.id) {
         if (existing.eventId !== game.eventId) {
           throw new ConflictError('Players can only move between tables in the same event.');
         }
         this.assertStartedConsent(existing, overrideStarted);
         sourceId = existing.id;
-        this.db.prepare(`
-          UPDATE GameResource SET ${existing.blackPlayerId === playerId ? 'blackPlayerId' : 'whitePlayerId'} = NULL
-          WHERE id = ?
-        `).run(existing.id);
-        this.db.prepare(`
-          UPDATE CheckInResource SET gameId = NULL, placement = NULL, side = NULL
-          WHERE gameId = ? AND playerId = ?
-        `).run(existing.id, playerId);
+        (await this.db.query(`
+          UPDATE "GameResource" SET ${existing.blackPlayerId === playerId ? '"blackPlayerId"' : '"whitePlayerId"'} = NULL
+          WHERE id = $1
+        `, [existing.id]));
+        (await this.db.query(`
+          UPDATE "CheckInResource" SET "gameId" = NULL, placement = NULL, side = NULL
+          WHERE "gameId" = $1 AND "playerId" = $2
+        `, [existing.id, playerId]));
       }
     }
-    this.db.prepare(`
-      UPDATE GameResource
-      SET ${side === 'black' ? 'blackPlayerId' : 'whitePlayerId'} = ?
-      WHERE id = ?
-    `).run(playerId, id);
+    (await this.db.query(`
+      UPDATE "GameResource"
+      SET ${side === 'black' ? '"blackPlayerId"' : '"whitePlayerId"'} = $1
+      WHERE id = $2
+    `, [playerId, id]));
     if (currentId !== null) {
-      this.db.prepare(`
-        UPDATE CheckInResource SET gameId = NULL, placement = NULL, side = NULL
-        WHERE gameId = ? AND playerId = ?
-      `).run(id, currentId);
+      (await this.db.query(`
+        UPDATE "CheckInResource" SET "gameId" = NULL, placement = NULL, side = NULL
+        WHERE "gameId" = $1 AND "playerId" = $2
+      `, [id, currentId]));
     }
     if (playerId !== null) {
-      if (game.eventId !== null) this.ensureSessionPairingCohort(game.eventId, playerId);
-      const checkIn = this.recordCheckIn(game.eventId, playerId, new Date().toISOString(), id,
-        opponentId === null ? 'waiting' : 'paired', side);
-      this.db.prepare(`
-        UPDATE CheckInResource SET gameId = ?, placement = ?, side = ? WHERE id = ?
-      `).run(id, opponentId === null ? 'waiting' : 'paired', side, checkIn.id);
+      if (game.eventId !== null) (await this.ensureSessionPairingCohort(game.eventId, playerId));
+      const checkIn = (await this.recordCheckIn(game.eventId, playerId, new Date().toISOString(), id,
+        opponentId === null ? 'waiting' : 'paired', side));
+      (await this.db.query(`
+        UPDATE "CheckInResource" SET "gameId" = $1, placement = $2, side = $3 WHERE id = $4
+      `, [id, opponentId === null ? 'waiting' : 'paired', side, checkIn.id]));
     }
     for (const affectedId of sourceId === null ? [id] : [sourceId, id]) {
-      const affected = this.getGame(affectedId);
+      const affected = (await this.getGame(affectedId));
       for (const seat of ['black', 'white'] as const) {
         const seatedId = seat === 'black' ? affected.blackPlayerId : affected.whitePlayerId;
         if (seatedId === null) continue;
-        this.db.prepare(`
-          UPDATE CheckInResource SET placement = ?, side = ? WHERE gameId = ? AND playerId = ?
-        `).run(affected.blackPlayerId !== null && affected.whitePlayerId !== null ? 'paired' : 'waiting',
-          seat, affectedId, seatedId);
+        (await this.db.query(`
+          UPDATE "CheckInResource" SET placement = $1, side = $2 WHERE "gameId" = $3 AND "playerId" = $4
+        `, [affected.blackPlayerId !== null && affected.whitePlayerId !== null ? 'paired' : 'waiting', seat, affectedId, seatedId]));
       }
     }
-    return this.getGame(id);
+    return (await this.getGame(id));
   }
 
   private assertStartedConsent(game: GameResource, overrideStarted: boolean): void {
@@ -1600,22 +1618,24 @@ export class ChessRepository {
     }
   }
 
-  moveWaitingPlayer(playerId: number, destinationGameId: number, overrideStarted = false): JoinedChessGame {
+  async moveWaitingPlayer(playerId: number, destinationGameId: number, overrideStarted = false): Promise<JoinedChessGame> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     if (!Number.isInteger(playerId) || playerId < 1000 || playerId > 2000) {
-      throw new ValidationError('playerId must be an integer between 1000 and 2000.');
+      throw new ValidationError('"playerId" must be an integer between 1000 and 2000.');
     }
     if (!Number.isInteger(destinationGameId) || destinationGameId < 1) {
       throw new ValidationError('destinationGameId must be a positive integer.');
     }
-    this.db.exec('BEGIN IMMEDIATE');
+
     try {
-      this.getPlayer(playerId);
-      const source = this.db.prepare(`
-        SELECT * FROM GameResource
-        WHERE result IS NULL AND cancelledAt IS NULL
-          AND (blackPlayerId = ? OR whitePlayerId = ?)
+      (await tx.getPlayer(playerId));
+      const source = (await tx.db.query(`
+        SELECT * FROM "GameResource"
+        WHERE result IS NULL AND "cancelledAt" IS NULL
+          AND ("blackPlayerId" = $1 OR "whitePlayerId" = $2)
         LIMIT 1
-      `).get(playerId, playerId) as GameResource | undefined;
+      `, [playerId, playerId])).rows[0] as GameResource | undefined;
       if (!source) throw new ConflictError('Player is not waiting at a table.');
       if (source.blackPlayerId !== null && source.whitePlayerId !== null) {
         throw new ConflictError('A player in an active game cannot be moved.');
@@ -1623,9 +1643,9 @@ export class ChessRepository {
       if (source.id === destinationGameId) {
         throw new ValidationError('Choose a different destination table.');
       }
-      const destination = this.getGame(destinationGameId);
-      this.assertStartedConsent(source, overrideStarted);
-      this.assertStartedConsent(destination, overrideStarted);
+      const destination = (await tx.getGame(destinationGameId));
+      tx.assertStartedConsent(source, overrideStarted);
+      tx.assertStartedConsent(destination, overrideStarted);
       if (destination.result !== null || destination.cancelledAt !== null
         || (destination.blackPlayerId === null) === (destination.whitePlayerId === null)) {
         throw new ConflictError('Destination table is not waiting for a player.');
@@ -1634,56 +1654,59 @@ export class ChessRepository {
         throw new ConflictError('Players can only move between tables in the same event.');
       }
       const side: CheckInSide = destination.blackPlayerId === null ? 'black' : 'white';
-      this.updateGameSeatInTransaction(destination.id, side, playerId, overrideStarted);
-      this.db.prepare('DELETE FROM GameResource WHERE id = ?').run(source.id);
-      const moved = this.getJoinedGame(destination.id);
-      this.db.exec('COMMIT');
+      (await tx.updateGameSeatInTransaction(destination.id, side, playerId, overrideStarted));
+      (await tx.db.query('DELETE FROM "GameResource" WHERE id = $1', [source.id]));
+      const moved = (await tx.getJoinedGame(destination.id));
+
       return moved;
     } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      if (sqliteMessage(error).includes('already belongs')) {
+
+      if (databaseError(error, '23505', 'ongoing_game_seats_pkey')) {
         throw new ConflictError('Player already belongs to another ongoing game.');
       }
       throw error;
     }
+
+    });
   }
 
-  cancelGame(
+  async cancelGame(
     id: number, rawReason?: string, now = () => new Date().toISOString(),
     overrideStarted = false, unfinishedOnly = false,
-  ): GameResource {
+  ): Promise<GameResource> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     const reason = rawReason?.trim() || null;
     if (reason && reason.length > 500) throw new ValidationError('Cancellation reason must be at most 500 characters.');
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const cancelled = this.cancelGameInTransaction(id, reason, now, overrideStarted, unfinishedOnly);
-      this.db.exec('COMMIT');
+
+
+      const cancelled = (await tx.cancelGameInTransaction(id, reason, now, overrideStarted, unfinishedOnly));
+
       return cancelled;
-    } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      throw error;
-    }
+
+
+    });
   }
 
-  private cancelGameInTransaction(
+  private async cancelGameInTransaction(
     id: number,
     reason: string | null,
     now: () => string,
     overrideStarted = false,
     unfinishedOnly = false,
-  ): GameResource {
-    const game = this.getGame(id);
+  ): Promise<GameResource> {
+    const game = (await this.getGame(id));
     if (unfinishedOnly && game.result !== null) {
       throw new ConflictError('A result has been recorded for this game. Review it before confirming cancellation.');
     }
     if (game.cancelledAt !== null) return game;
     if (game.result === null) {
       this.assertStartedConsent(game, overrideStarted);
-      this.db.prepare(`
-        UPDATE CheckInResource SET gameId = NULL, placement = NULL, side = NULL
-        WHERE gameId = ? AND eventId IS NOT NULL
-      `).run(id);
-      this.db.prepare('DELETE FROM GameResource WHERE id = ?').run(id);
+      (await this.db.query(`
+        UPDATE "CheckInResource" SET "gameId" = NULL, placement = NULL, side = NULL
+        WHERE "gameId" = $1 AND "eventId" IS NOT NULL
+      `, [id]));
+      (await this.db.query('DELETE FROM "GameResource" WHERE id = $1', [id]));
       return game;
     }
     const cancelledAt = now();
@@ -1694,16 +1717,17 @@ export class ChessRepository {
       { id: game.whitePlayerId as number },
       { id: game.blackPlayerId as number },
     ];
-    const blocked = players.flatMap(({ id: playerId }) => {
-      const later = this.db.prepare(`
-        SELECT 1 FROM GameResource
-        WHERE cancelledAt IS NULL AND result IS NOT NULL
-          AND (whitePlayerId = ? OR blackPlayerId = ?)
-          AND (finishedAt > ? OR (finishedAt = ? AND id > ?))
+    const blocked: string[] = [];
+    for (const { id: playerId } of players) {
+      const later = (await this.db.query(`
+        SELECT 1 FROM "GameResource"
+        WHERE "cancelledAt" IS NULL AND result IS NOT NULL
+          AND ("whitePlayerId" = $1 OR "blackPlayerId" = $2)
+          AND ("finishedAt" > $3 OR ("finishedAt" = $4 AND id > $5))
         LIMIT 1
-      `).get(playerId, playerId, game.finishedAt, game.finishedAt, game.id);
-      return later ? [this.getPlayer(playerId).name] : [];
-    });
+      `, [playerId, playerId, game.finishedAt, game.finishedAt, game.id])).rows[0];
+      if (later) blocked.push((await this.getPlayer(playerId)).name);
+    }
     blocked.sort((left, right) => left.localeCompare(right));
     if (blocked.length) {
       const subject = blocked.length === 1 ? blocked[0] : `${blocked[0]} and ${blocked[1]}`;
@@ -1712,65 +1736,65 @@ export class ChessRepository {
         + 'Cancelling this game would affect their Elo and other players’ Elo. Contact your administrator.',
       );
     }
-    const originalEvents = this.db.prepare(`
-      SELECT playerId, opponentId, result, delta
-      FROM RatingEventResource WHERE gameId = ? AND reason = 'game'
-      ORDER BY playerId
-    `).all(id) as unknown as Array<{
+    const originalEvents = (await this.db.query(`
+      SELECT "playerId", "opponentId", result, delta
+      FROM "RatingEventResource" WHERE "gameId" = $1 AND reason = 'game'
+      ORDER BY "playerId"
+    `, [id])).rows as unknown as Array<{
       playerId: number; opponentId: number; result: GameResult; delta: number
     }>;
     if (originalEvents.length !== 2) throw new Error(`Game ${id} does not have two original rating events.`);
-    const insert = this.db.prepare(`
-      INSERT INTO RatingEventResource(
-        playerId, gameId, previousRating, rating, delta, recordedAt, reason, opponentId, result
-      ) VALUES (?, ?, ?, ?, ?, ?, 'compensation', ?, ?)
-    `);
+    const insert = `
+      INSERT INTO "RatingEventResource"(
+        "playerId", "gameId", "previousRating", rating, delta, "recordedAt", reason, "opponentId", result
+      ) VALUES ($1, $2, $3, $4, $5, $6, 'compensation', $7, $8)
+    `;
     for (const event of originalEvents) {
-      const player = this.getPlayer(event.playerId);
-      insert.run(
+      const player = (await this.getPlayer(event.playerId));
+      await this.db.query(insert, [
         event.playerId, id, player.rating, player.rating - event.delta, -event.delta,
         cancelledAt, event.opponentId, event.result,
-      );
-      this.db.prepare('UPDATE PlayerResource SET rating = ? WHERE id = ?')
-        .run(player.rating - event.delta, event.playerId);
+      ]);
+      (await this.db.query('UPDATE "PlayerResource" SET rating = $1 WHERE id = $2', [player.rating - event.delta, event.playerId]));
     }
-    this.db.prepare(`
-      UPDATE GameResource SET cancelledAt = ?, cancellationReason = ? WHERE id = ? AND cancelledAt IS NULL
-    `).run(cancelledAt, reason, id);
-    this.assertRatingProjectionIntegrity();
-    return this.getGame(id);
+    (await this.db.query(`
+      UPDATE "GameResource" SET "cancelledAt" = $1, "cancellationReason" = $2 WHERE id = $3 AND "cancelledAt" IS NULL
+    `, [cancelledAt, reason, id]));
+    (await this.assertRatingProjectionIntegrity());
+    return (await this.getGame(id));
   }
 
-  finalizeGame(id: number, result: GameResult, now = () => new Date().toISOString()): GameResource {
+  async finalizeGame(id: number, result: GameResult, now = () => new Date().toISOString()): Promise<GameResource> {
+    return this.db.transaction(async (db) => {
+      const tx = new ChessRepository(db, this.randomIndex);
     if (!['1-0', '0-1', '1/2-1/2'].includes(result)) {
       throw new ValidationError('Result must be 1-0, 0-1, or 1/2-1/2.');
     }
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const existing = this.getGame(id);
+
+
+      const existing = (await tx.getGame(id));
       if (existing.cancelledAt !== null) throw new ConflictError(`Game ${id} is cancelled.`);
       if (existing.result !== null) {
         if (existing.result !== result) {
           throw new ConflictError(`Game ${id} already has a different final result.`);
         }
-        this.db.exec('COMMIT');
+
         return existing;
       }
       const finishedAt = now();
       if (typeof finishedAt !== 'string' || Number.isNaN(Date.parse(finishedAt))) {
         throw new Error('Clock source returned an invalid ISO timestamp.');
       }
-      const finalized = this.finalizeGameInTransaction(id, result, finishedAt);
-      this.db.exec('COMMIT');
+      const finalized = (await tx.finalizeGameInTransaction(id, result, finishedAt));
+
       return finalized;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+
+
+    });
   }
 
-  private finalizeGameInTransaction(id: number, result: GameResult, finishedAt: string, pairNext = true): GameResource {
-    const game = this.getGame(id);
+  private async finalizeGameInTransaction(id: number, result: GameResult, finishedAt: string, pairNext = true): Promise<GameResource> {
+    const game = (await this.getGame(id));
     if (game.cancelledAt !== null) throw new ConflictError(`Game ${id} is cancelled.`);
     if (game.result !== null) {
       if (game.result !== result) {
@@ -1781,175 +1805,173 @@ export class ChessRepository {
     if (game.blackPlayerId === null || game.whitePlayerId === null) {
       throw new ValidationError('Both seats must be occupied before setting a result.');
     }
-    const black = this.getPlayer(game.blackPlayerId);
-    const white = this.getPlayer(game.whitePlayerId);
-    const updated = this.db.prepare(`
-      UPDATE GameResource SET result = ?, finishedAt = ?
-      WHERE id = ? AND result IS NULL
-    `).run(result, finishedAt, id);
-    if (updated.changes !== 1) throw new ConflictError(`Game ${id} already has a final result.`);
+    const black = (await this.getPlayer(game.blackPlayerId));
+    const white = (await this.getPlayer(game.whitePlayerId));
+    const updated = (await this.db.query(`
+      UPDATE "GameResource" SET result = $1, "finishedAt" = $2
+      WHERE id = $3 AND result IS NULL
+    `, [result, finishedAt, id]));
+    if (updated.rowCount !== 1) throw new ConflictError(`Game ${id} already has a final result.`);
     const { whiteDelta, blackDelta } = calculateElo(white.rating, black.rating, result);
-    const insertEvent = this.db.prepare(`
-      INSERT INTO RatingEventResource(
-        playerId, gameId, previousRating, rating, delta, recordedAt,
-        reason, opponentId, result
-      ) VALUES (?, ?, ?, ?, ?, ?, 'game', ?, ?)
-    `);
-    insertEvent.run(
+    const insertEvent = `
+      INSERT INTO "RatingEventResource"(
+        "playerId", "gameId", "previousRating", rating, delta, "recordedAt",
+        reason, "opponentId", result
+      ) VALUES ($1, $2, $3, $4, $5, $6, 'game', $7, $8)
+    `;
+    await this.db.query(insertEvent, [
       white.id, id, white.rating, white.rating + whiteDelta,
       whiteDelta, finishedAt, black.id, result,
-    );
-    insertEvent.run(
+    ]);
+    await this.db.query(insertEvent, [
       black.id, id, black.rating, black.rating + blackDelta,
       blackDelta, finishedAt, white.id, result,
-    );
-    this.db.prepare('UPDATE PlayerResource SET rating = ? WHERE id = ?')
-      .run(white.rating + whiteDelta, white.id);
-    this.db.prepare('UPDATE PlayerResource SET rating = ? WHERE id = ?')
-      .run(black.rating + blackDelta, black.id);
-    this.assertRatingProjectionIntegrity();
+    ]);
+    (await this.db.query('UPDATE "PlayerResource" SET rating = $1 WHERE id = $2', [white.rating + whiteDelta, white.id]));
+    (await this.db.query('UPDATE "PlayerResource" SET rating = $1 WHERE id = $2', [black.rating + blackDelta, black.id]));
+    (await this.assertRatingProjectionIntegrity());
     if (game.eventId !== null) {
-      this.db.prepare(`
-        UPDATE CheckInResource SET gameId = NULL, placement = NULL, side = NULL
-        WHERE eventId = ? AND gameId = ?
-      `).run(game.eventId, id);
-      if (pairNext) this.pairAvailableSessionPlayers(game.eventId);
+      (await this.db.query(`
+        UPDATE "CheckInResource" SET "gameId" = NULL, placement = NULL, side = NULL
+        WHERE "eventId" = $1 AND "gameId" = $2
+      `, [game.eventId, id]));
+      if (pairNext) (await this.pairAvailableSessionPlayers(game.eventId));
     }
-    return this.getGame(id);
+    return (await this.getGame(id));
   }
 
-  listLeaderboard(limit = 100, eventId?: number): LeaderboardEntry[] {
+  async listLeaderboard(limit = 100, eventId?: number): Promise<LeaderboardEntry[]> {
       if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
         throw new ValidationError('Leaderboard limit must be an integer between 1 and 200.');
       }
-      this.assertRatingProjectionIntegrity();
-      if (eventId !== undefined) this.resolveEventId(eventId);
+      (await this.assertRatingProjectionIntegrity());
+      if (eventId !== undefined) (await this.resolveEventId(eventId));
       const membershipJoin = eventId === undefined
         ? ''
-        : `INNER JOIN CheckInResource AS ep ON ep.playerId = p.id AND ep.eventId = ?
-          LEFT JOIN PairingCohortResource AS cohort
-            ON cohort.eventId = ep.eventId AND cohort.playerId = p.id`;
+        : `INNER JOIN "CheckInResource" AS ep ON ep."playerId" = p.id AND ep."eventId" = $1
+          LEFT JOIN "PairingCohortResource" AS cohort
+            ON cohort."eventId" = ep."eventId" AND cohort."playerId" = p.id`;
       const sessionRecords = eventId === undefined
-        ? `SELECT p.id, 0 AS sessionGamesPlayed, 0 AS sessionWins,
-            0 AS sessionLosses, 0 AS sessionDraws
-          FROM PlayerResource AS p`
+        ? `SELECT p.id, 0 AS "sessionGamesPlayed", 0 AS "sessionWins",
+            0 AS "sessionLosses", 0 AS "sessionDraws"
+          FROM "PlayerResource" AS p`
         : `SELECT p.id,
-            COUNT(g.id) AS sessionGamesPlayed,
+            COUNT(g.id) AS "sessionGamesPlayed",
             SUM(CASE
-              WHEN (g.whitePlayerId = p.id AND g.result = '1-0')
-                OR (g.blackPlayerId = p.id AND g.result = '0-1') THEN 1 ELSE 0 END) AS sessionWins,
+              WHEN (g."whitePlayerId" = p.id AND g.result = '1-0')
+                OR (g."blackPlayerId" = p.id AND g.result = '0-1') THEN 1 ELSE 0 END) AS "sessionWins",
             SUM(CASE
-              WHEN (g.whitePlayerId = p.id AND g.result = '0-1')
-                OR (g.blackPlayerId = p.id AND g.result = '1-0') THEN 1 ELSE 0 END) AS sessionLosses,
-            SUM(CASE WHEN g.result = '1/2-1/2' THEN 1 ELSE 0 END) AS sessionDraws
-          FROM PlayerResource AS p
-          LEFT JOIN GameResource AS g
-            ON g.eventId = ? AND g.result IS NOT NULL AND g.cancelledAt IS NULL
-            AND (g.whitePlayerId = p.id OR g.blackPlayerId = p.id)
+              WHEN (g."whitePlayerId" = p.id AND g.result = '0-1')
+                OR (g."blackPlayerId" = p.id AND g.result = '1-0') THEN 1 ELSE 0 END) AS "sessionLosses",
+            SUM(CASE WHEN g.result = '1/2-1/2' THEN 1 ELSE 0 END) AS "sessionDraws"
+          FROM "PlayerResource" AS p
+          LEFT JOIN "GameResource" AS g
+            ON g."eventId" = $2 AND g.result IS NOT NULL AND g."cancelledAt" IS NULL
+            AND (g."whitePlayerId" = p.id OR g."blackPlayerId" = p.id)
           GROUP BY p.id`;
-      return this.db.prepare(`
+      return (await this.db.query(`
         WITH records AS (
-          SELECT p.id, p.name, p.scanningIdentifier, p.rating AS currentRating,
-            ${eventId === undefined ? '' : 'cohort.cohort, ep.checkedOutAt,'}
-            COUNT(g.id) AS gamesPlayed,
+          SELECT p.id, p.name, p."scanningIdentifier", p.rating AS "currentRating",
+            ${eventId === undefined ? '' : 'cohort.cohort, ep."checkedOutAt",'}
+            COUNT(g.id) AS "gamesPlayed",
             SUM(CASE
-              WHEN (g.whitePlayerId = p.id AND g.result = '1-0')
-                OR (g.blackPlayerId = p.id AND g.result = '0-1') THEN 1 ELSE 0 END) AS wins,
+              WHEN (g."whitePlayerId" = p.id AND g.result = '1-0')
+                OR (g."blackPlayerId" = p.id AND g.result = '0-1') THEN 1 ELSE 0 END) AS wins,
             SUM(CASE
-              WHEN (g.whitePlayerId = p.id AND g.result = '0-1')
-                OR (g.blackPlayerId = p.id AND g.result = '1-0') THEN 1 ELSE 0 END) AS losses,
+              WHEN (g."whitePlayerId" = p.id AND g.result = '0-1')
+                OR (g."blackPlayerId" = p.id AND g.result = '1-0') THEN 1 ELSE 0 END) AS losses,
             SUM(CASE WHEN g.result = '1/2-1/2' THEN 1 ELSE 0 END) AS draws,
-            MAX(g.finishedAt) AS lastPlayedAt
-          FROM PlayerResource p
+            MAX(g."finishedAt") AS "lastPlayedAt"
+          FROM "PlayerResource" p
           ${membershipJoin}
-          LEFT JOIN GameResource g
-            ON g.result IS NOT NULL AND g.cancelledAt IS NULL
-            AND (g.whitePlayerId = p.id OR g.blackPlayerId = p.id)
-          GROUP BY p.id
+          LEFT JOIN "GameResource" g
+            ON g.result IS NOT NULL AND g."cancelledAt" IS NULL
+            AND (g."whitePlayerId" = p.id OR g."blackPlayerId" = p.id)
+          GROUP BY p.id ${eventId === undefined ? '' : ', cohort.cohort, ep."checkedOutAt"'}
         ),
         session_records AS (
           ${sessionRecords}
         )
         SELECT ROW_NUMBER() OVER (
-          ORDER BY r.currentRating DESC, r.gamesPlayed DESC,
-            r.name COLLATE NOCASE ASC, r.id ASC
+          ORDER BY r."currentRating" DESC, r."gamesPlayed" DESC,
+            lower(r.name) COLLATE "C" ASC, r.id ASC
           ) AS rank,
           r.*,
           CASE
-            ${eventId === undefined ? '' : "WHEN r.checkedOutAt IS NOT NULL THEN 'checked-out'"}
+            ${eventId === undefined ? '' : `WHEN r."checkedOutAt" IS NOT NULL THEN 'checked-out'`}
             WHEN ongoing.id IS NULL THEN '${eventId === undefined ? 'not-checked-in' : 'available'}'
-            WHEN ongoing.startedAt IS NOT NULL THEN 'playing'
-            WHEN ongoing.blackPlayerId IS NULL OR ongoing.whitePlayerId IS NULL THEN 'waiting'
+            WHEN ongoing."startedAt" IS NOT NULL THEN 'playing'
+            WHEN ongoing."blackPlayerId" IS NULL OR ongoing."whitePlayerId" IS NULL THEN 'waiting'
             ELSE 'paired'
-          END AS checkInStatus,
-          ongoing.tableNumber,
-          opponent.name AS opponentName,
-          sr.sessionGamesPlayed, sr.sessionWins, sr.sessionLosses, sr.sessionDraws
+          END AS "checkInStatus",
+          ongoing."tableNumber",
+          opponent.name AS "opponentName",
+          sr."sessionGamesPlayed", sr."sessionWins", sr."sessionLosses", sr."sessionDraws"
         FROM records AS r
         INNER JOIN session_records AS sr ON sr.id = r.id
-        LEFT JOIN GameResource AS ongoing
-          ON ongoing.result IS NULL AND ongoing.cancelledAt IS NULL
-          ${eventId === undefined ? '' : 'AND ongoing.eventId = ?'}
-          AND (ongoing.whitePlayerId = r.id OR ongoing.blackPlayerId = r.id)
-        LEFT JOIN PlayerResource AS opponent
+        LEFT JOIN "GameResource" AS ongoing
+          ON ongoing.result IS NULL AND ongoing."cancelledAt" IS NULL
+          ${eventId === undefined ? '' : 'AND ongoing."eventId" = $3'}
+          AND (ongoing."whitePlayerId" = r.id OR ongoing."blackPlayerId" = r.id)
+        LEFT JOIN "PlayerResource" AS opponent
           ON opponent.id = CASE
-            WHEN ongoing.whitePlayerId = r.id THEN ongoing.blackPlayerId
-            ELSE ongoing.whitePlayerId
+            WHEN ongoing."whitePlayerId" = r.id THEN ongoing."blackPlayerId"
+            ELSE ongoing."whitePlayerId"
           END
-        ${eventId === undefined ? '' : 'WHERE r.checkedOutAt IS NULL OR sr.sessionGamesPlayed > 0'}
-        ORDER BY r.currentRating DESC, r.gamesPlayed DESC,
-          r.name COLLATE NOCASE ASC, r.id ASC
-        LIMIT ?
-      `).all(...(eventId === undefined
+        ${eventId === undefined ? '' : 'WHERE r."checkedOutAt" IS NULL OR sr."sessionGamesPlayed" > 0'}
+        ORDER BY r."currentRating" DESC, r."gamesPlayed" DESC,
+          lower(r.name) COLLATE "C" ASC, r.id ASC
+        LIMIT ${eventId === undefined ? '$1' : '$4'}
+      `, [...(eventId === undefined
         ? [limit]
-        : [eventId, eventId, eventId, limit])) as unknown as LeaderboardEntry[];
+        : [eventId, eventId, eventId, limit])])).rows as unknown as LeaderboardEntry[];
   }
 
-  getPlayerProfile(id: number, recentLimit = 10): PlayerProfile {
+  async getPlayerProfile(id: number, recentLimit = 10): Promise<PlayerProfile> {
       if (!Number.isInteger(id) || id < 1000 || id > 2000) {
         throw new ValidationError('Player id must be between 1000 and 2000.');
       }
       if (!Number.isInteger(recentLimit) || recentLimit < 1 || recentLimit > 50) {
         throw new ValidationError('Recent game limit must be an integer between 1 and 50.');
       }
-      const player = this.getPlayer(id);
-      const entry = this.listLeaderboard(200).find((candidate) => candidate.id === id);
+      const player = (await this.getPlayer(id));
+      const entry = (await this.listLeaderboard(200)).find((candidate) => candidate.id === id);
       if (!entry) throw new NotFoundError(`Player ${id} was not found.`);
-      const ratingHistory = this.db.prepare(`
-        SELECT event.id, event.gameId, event.previousRating, event.rating, event.delta,
-          event.recordedAt, event.reason, event.opponentId, event.result,
-          opponent.name AS opponentName,
-          opponentEvent.previousRating AS opponentRatingBefore,
-          opponentEvent.delta AS opponentDelta,
+      const ratingHistory = (await this.db.query(`
+        SELECT event.id, event."gameId", event."previousRating", event.rating, event.delta,
+          event."recordedAt", event.reason, event."opponentId", event.result,
+          opponent.name AS "opponentName",
+          opponentEvent."previousRating" AS "opponentRatingBefore",
+          opponentEvent.delta AS "opponentDelta",
           CASE
             WHEN event.result = '1/2-1/2' THEN 'draw'
-            WHEN (event.result = '1-0' AND game.whitePlayerId = event.playerId)
-              OR (event.result = '0-1' AND game.blackPlayerId = event.playerId) THEN 'win'
+            WHEN (event.result = '1-0' AND game."whitePlayerId" = event."playerId")
+              OR (event.result = '0-1' AND game."blackPlayerId" = event."playerId") THEN 'win'
             WHEN event.result IS NOT NULL AND game.id IS NOT NULL THEN 'loss'
             ELSE NULL
           END AS outcome
-        FROM RatingEventResource AS event
-        LEFT JOIN PlayerResource AS opponent ON opponent.id = event.opponentId
-        LEFT JOIN RatingEventResource AS opponentEvent ON opponentEvent.gameId = event.gameId
-          AND opponentEvent.playerId = event.opponentId AND opponentEvent.reason = event.reason
-        LEFT JOIN GameResource AS game ON game.id = event.gameId
-        WHERE event.playerId = ?
+        FROM "RatingEventResource" AS event
+        LEFT JOIN "PlayerResource" AS opponent ON opponent.id = event."opponentId"
+        LEFT JOIN "RatingEventResource" AS opponentEvent ON opponentEvent."gameId" = event."gameId"
+          AND opponentEvent."playerId" = event."opponentId" AND opponentEvent.reason = event.reason
+        LEFT JOIN "GameResource" AS game ON game.id = event."gameId"
+        WHERE event."playerId" = $1
         ORDER BY event.id ASC
-      `).all(id) as unknown as PlayerProfile['ratingHistory'];
-      const recentRows = this.db.prepare(`
-        SELECT g.id, g.tableNumber, g.whitePlayerId, g.blackPlayerId, g.result, g.finishedAt,
-          opponent.id AS opponentId, opponent.name AS opponentName,
-          event.previousRating AS ratingBefore, event.rating AS ratingAfter, event.delta,
-          opponentEvent.rating AS opponentRating, opponentEvent.delta AS opponentDelta
-        FROM GameResource g
-        JOIN RatingEventResource event ON event.gameId = g.id AND event.playerId = ?
-        JOIN PlayerResource opponent ON opponent.id = event.opponentId
-        JOIN RatingEventResource opponentEvent ON opponentEvent.gameId = g.id
-          AND opponentEvent.playerId = opponent.id AND opponentEvent.reason = 'game'
-        WHERE g.result IS NOT NULL AND g.cancelledAt IS NULL AND event.reason = 'game'
-        ORDER BY g.finishedAt DESC, g.id DESC
-        LIMIT ?
-      `).all(id, recentLimit) as unknown as Array<{
+      `, [id])).rows as unknown as PlayerProfile['ratingHistory'];
+      const recentRows = (await this.db.query(`
+        SELECT g.id, g."tableNumber", g."whitePlayerId", g."blackPlayerId", g.result, g."finishedAt",
+          opponent.id AS "opponentId", opponent.name AS "opponentName",
+          event."previousRating" AS "ratingBefore", event.rating AS "ratingAfter", event.delta,
+          opponentEvent.rating AS "opponentRating", opponentEvent.delta AS "opponentDelta"
+        FROM "GameResource" g
+        JOIN "RatingEventResource" event ON event."gameId" = g.id AND event."playerId" = $1
+        JOIN "PlayerResource" opponent ON opponent.id = event."opponentId"
+        JOIN "RatingEventResource" opponentEvent ON opponentEvent."gameId" = g.id
+          AND opponentEvent."playerId" = opponent.id AND opponentEvent.reason = 'game'
+        WHERE g.result IS NOT NULL AND g."cancelledAt" IS NULL AND event.reason = 'game'
+        ORDER BY g."finishedAt" DESC, g.id DESC
+        LIMIT $2
+      `, [id, recentLimit])).rows as unknown as Array<{
         id: number; tableNumber: number; whitePlayerId: number; blackPlayerId: number;
         result: GameResult; finishedAt: string; opponentId: number; opponentName: string;
         ratingBefore: number; ratingAfter: number; delta: number;
@@ -1958,7 +1980,7 @@ export class ChessRepository {
       return {
         ...entry,
         name: player.name,
-        ongoingGames: this.listJoinedGames('ongoing')
+        ongoingGames: (await this.listJoinedGames('ongoing'))
           .filter((game) => game.blackPlayerId === id || game.whitePlayerId === id),
         recentGames: recentRows.map((game) => {
           const color = game.whitePlayerId === id ? 'white' as const : 'black' as const;

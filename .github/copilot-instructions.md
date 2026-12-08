@@ -1,5 +1,24 @@
 # Sunset Chess repository workflow
 
+## Cloud publication branch
+
+- [azure.json](../azure.json) identifies the separate Azure evaluation target.
+  Its PostgreSQL database and Entra registration are independent of local
+  development. [compose.yaml](../compose.yaml) is the isolated development
+  stack on ports 4180/55432, not the preserved SQLite deployment.
+- The running SQLite instances on ports 4176 and 4175, their images, and their
+  volumes are protected. Do not redeploy, stop, migrate, or mount them writable.
+  The guarded legacy online-backup helper is allowed only with explicit source
+  backup authorization; it cannot back up PostgreSQL.
+- For cloud backups use native PostgreSQL tooling with the confirmed target,
+  verify the snapshot through an isolated restore, and retain it outside live
+  storage/worktrees. See [README](../README.md#cloud-deployment-and-recovery).
+- Use `npm run deploy:azure -- --confirm-resource-group <confirmed-group>` for
+  Azure delivery. Never substitute a legacy worktree's deployment command.
+- Local development uses a different Entra application audience and synthetic
+  data. Only explicitly approved delegated identities access APIs/MCP; do not
+  add a local-auth bypass or enable app-only principals without approval.
+
 ## Start of each development session
 
 - Discover deployment targets from the current branch's deployment

@@ -1,0 +1,15 @@
+{
+  "subscriptionId": "f471c77f-bee8-4975-999a-e7dcdafb1fd7",
+  "tenantId": "f3fd9065-a1e6-491e-959a-c53386be12df",
+  "resourceGroup": "rg-sunset-chess-online-eastus",
+  "application": "sunset-chess-online",
+  "environment": "sunset-chess-online-env",
+  "registry": "sunsetchessonline20261207",
+  "identity": "sunset-chess-online-identity",
+  "postgresServer": "sunset-chess-pg-central-20261207",
+  "postgresDatabase": "sunset_chess",
+  "postgresSchema": "sunset",
+  "postgresRole": "sunset_chess_app",
+  "clientId": "4806532f-24c4-4f98-8e13-ae36f08bdb73",
+  "agentClientId": "1e93a6ac-252c-4d4f-a367-dc737cb8980a"
+}

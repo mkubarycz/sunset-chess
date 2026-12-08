@@ -203,7 +203,7 @@ const SEAT_SCAN_ACKNOWLEDGEMENT_MS = 1_000
 const PLAYER_LOOKUP_REENTRY_RESET_MS = 250
 
 const stateCopy: Record<CameraState, { title: string; detail: string }> = {
-  initial: { title: 'Ready when you are', detail: 'Point your camera at a QR code. Frames stay on this device.' },
+  initial: { title: 'Camera off', detail: 'Start the camera when you need to scan a QR code. Frames stay on this device.' },
   requesting: { title: 'Waiting for camera permission', detail: 'Use your browser prompt to allow camera access.' },
   active: { title: 'Scanning for a QR code', detail: 'Hold the code steady inside the camera view.' },
   inactive: {
@@ -3118,11 +3118,6 @@ export default function App({
     scheduleScan,
     stopCamera,
   ])
-
-  useEffect(() => {
-    const deferredStart = window.setTimeout(() => void startCamera(), 0)
-    return () => window.clearTimeout(deferredStart)
-  }, [startCamera])
 
   useEffect(() => {
     if (typeof ResizeObserver === 'undefined') return

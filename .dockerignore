@@ -1,5 +1,15 @@
 node_modules
 dist
+dist-server
 .git
 .DS_Store
 npm-debug.log
+.env
+.env.*
+!.env.example
+coverage
+.*migration.mjs
+.test-data
+*.sqlite*
+*.sqlite3*
+*.db*
