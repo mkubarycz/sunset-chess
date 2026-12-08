@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { z } from 'zod';
 import { reconcileAppEgressRules } from './deploy-azure-firewall.js';
+import { privateRuntimeConfigPath } from './deploy-azure-runtime-config.js';
 import { isRequestedReleaseReady, releaseAppSchema, revisionSchema } from './release-azure.js';
 
 const config = z.object({
@@ -25,6 +26,9 @@ const argument = (name: string) => {
 if (argument('--confirm-resource-group') !== config.resourceGroup) {
   throw new Error(`Pass --confirm-resource-group ${config.resourceGroup}; no local deployment is performed.`);
 }
+const buildContext = resolve(import.meta.dirname, '..');
+const suppliedRuntimePath = argument('--runtime-config');
+const runtimePath = suppliedRuntimePath ? privateRuntimeConfigPath(suppliedRuntimePath, buildContext) : undefined;
 
 function azure(
   command: string[],
@@ -55,7 +59,6 @@ if (existingImage && !existingImage.startsWith(`${registry}/sunset-chess:`)) {
   throw new Error('An existing image must belong to this deployment registry and repository.');
 }
 const image = existingImage ?? `${registry}/sunset-chess:${tag}`;
-const runtimePath = argument('--runtime-config');
 const runtimeSchema = z.object({
   name: z.string(),
   properties: z.object({
@@ -71,9 +74,6 @@ const runtimeSchema = z.object({
 }).passthrough();
 let initialRuntime: z.infer<typeof runtimeSchema> | undefined;
 if (runtimePath) {
-  if ((statSync(runtimePath).mode & 0o077) !== 0) {
-    throw new Error('The initial runtime configuration must be a private mode-600 file.');
-  }
   initialRuntime = runtimeSchema.parse(JSON.parse(readFileSync(runtimePath, 'utf8')));
   if (initialRuntime.name !== config.application
     || initialRuntime.properties.managedEnvironmentId.toLowerCase() !== environmentId.toLowerCase()) {
@@ -86,7 +86,7 @@ if (!existingImage) {
   execFileSync('az', [
     'acr', 'build', '--subscription', config.subscriptionId, '--registry', config.registry,
     '--platform', 'linux/amd64', '--image', `sunset-chess:${tag}`, '--file', 'Dockerfile', '.',
-  ], { cwd: resolve(import.meta.dirname, '..'), stdio: 'inherit' });
+  ], { cwd: buildContext, stdio: 'inherit' });
 }
 
 if (initialRuntime) {

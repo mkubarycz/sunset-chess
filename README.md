@@ -111,7 +111,8 @@ The guarded [deployment command](scripts/deploy-azure.ts) verifies the subscript
 tenant and destination, builds a Linux/amd64 image in the private registry,
 updates only the named Azure app, refreshes its explicit egress firewall rules,
 and waits for HTTPS health. Initial creation additionally requires a private
-mode-600 `--runtime-config` file; it must never be committed. Existing image-only
+mode-600 `--runtime-config` file outside the checkout/build context (both its supplied
+path and resolved symlink target); it must never be committed. Existing image-only
 updates retain Azure-hosted secrets. Rotate Entra client secrets before their
 expiry and update the corresponding Container App secret. No deployment command
 in this branch targets the preserved SQLite instances.
