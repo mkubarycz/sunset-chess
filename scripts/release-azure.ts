@@ -17,7 +17,7 @@ export const releaseAppSchema = z.object({
   })),
   containers: z.array(containerSchema).length(1),
 });
-const revisionSchema = z.object({
+export const revisionSchema = z.object({
   name: z.string(),
   properties: z.object({
     active: z.boolean(), healthState: z.string(),

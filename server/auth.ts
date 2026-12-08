@@ -255,7 +255,7 @@ export function createEntraAuthentication(
       }
       if (url.pathname === '/auth/callback') {
         if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed.' });
-        res.setHeader('set-cookie', [clearLogin(), clearSession()]);
+        res.setHeader('set-cookie', [clearLogin()]);
         try {
           const transaction = await unseal('login', jar.get(loginName) ?? '');
           const code = url.searchParams.get('code');

@@ -25,10 +25,23 @@
   `Validate` CI, Copilot review and resolved threads, PR merge, then an immutable
   main release tag. The Commander owns publishing and protected `azure-release`
   delivery; no second human approver or policy bypass is required for the owner.
-- Only an explicitly requested private local investigation may refresh Azure
-  records into NEW isolated local storage using the
+- An explicitly requested or confirmed-assignment private local development,
+  manual-testing, or investigation task may refresh Azure records into NEW isolated local storage using the
   [guarded native refresh procedure](../docs/database-refresh.md).
-  Routine development/tests remain synthetic; CI never accesses cloud databases.
+  Automated tests remain synthetic; CI never accesses cloud databases.
+
+## Learnings
+
+At intake, the Commander separates the user's message stream into discrete work
+items, preserving short verbatim technical excerpts while omitting secrets and
+unnecessary personal details. Create or reuse an appropriately scoped Working
+Memory feature/task and link its interactive worker chat; keep authored requests
+separate from handoff and delivery messages. Keep the Commander's main conversation for
+decisions, blockers, and brief delivery updates, with technical research and
+implementation discussion in the task chat. For example, domain options and
+teacher onboarding are separate features, not additions to the release-debugging
+thread; capture shared Commander-policy feedback for review instead of silently
+editing global or personal agent definitions.
 
 ## Start of each development session
 

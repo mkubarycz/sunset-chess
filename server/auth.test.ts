@@ -236,8 +236,40 @@ describe('MSAL authorization-code transaction and browser session', () => {
       });
       expect(response.status).toBe(401);
       expect(f.redeem).not.toHaveBeenCalled();
-      expect(response.headers['set-cookie']).toHaveLength(2);
+      expect(response.headers['set-cookie']).toEqual([
+        expect.stringMatching(/^__Host-sunset-login=;.*Max-Age=0/),
+      ]);
       expect(response.body).not.toContain('SECRET');
+    },
+  );
+
+  it.each(['missing-login', 'wrong-state', 'failed-redemption'])(
+    'preserves an authenticated browser session after a cross-site callback with %s', async (failure) => {
+      const f = await fixture();
+      const session = await f.session();
+      const { pending, state } = await f.login();
+      const browser = new Map([session, pending].map((value) => {
+        const [name, content] = value.split('=');
+        return [name, content] as const;
+      }));
+      if (failure === 'missing-login') browser.delete('__Host-sunset-login');
+      if (failure === 'failed-redemption') f.redeem.mockRejectedValueOnce(new Error('Synthetic provider failure'));
+      const cookieHeader = () => [...browser].map(([name, value]) => `${name}=${value}`).join('; ');
+      const response = await f.call(`/auth/callback?code=invalid&state=${failure === 'wrong-state' ? 'invalid' : state}`, {
+        headers: { cookie: cookieHeader(), 'sec-fetch-site': 'cross-site' },
+      });
+      expect(response.status).toBe(401);
+      // Apply the response cookies as a browser would before the next request.
+      for (const header of response.headers['set-cookie'] ?? []) {
+        const [name, value] = header.split(';')[0].split('=');
+        if (header.includes('Max-Age=0')) browser.delete(name);
+        else browser.set(name, value);
+      }
+      expect(browser.has('__Host-sunset-login')).toBe(false);
+      const sessionInfo = await f.call('/auth/session', { headers: { cookie: cookieHeader() } });
+      expect(sessionInfo.status).toBe(200);
+      expect(JSON.parse(sessionInfo.body)).toMatchObject({ authenticated: true, userId });
+      expect((await f.call('/api/sessions', { headers: { cookie: cookieHeader() } })).status).toBe(200);
     },
   );
 

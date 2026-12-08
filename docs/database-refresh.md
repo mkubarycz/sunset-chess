@@ -1,8 +1,8 @@
 # Explicitly requested private local Azure database refresh
 
-This is the narrow exception to synthetic-only development: the user may
-explicitly request the latest Azure database for a private local investigation.
-It is **not** permission to access cloud data routinely, use it in CI/tests,
+This is the guarded path for a requested or confirmed-assignment latest Azure
+snapshot for private local development, manual testing, or investigation.
+It is **not** permission for unrelated cloud access, use in CI/automated tests,
 publish screenshots/records, upload archives, or copy cloud authentication
 secrets. Agents must obtain the specific request and confirmed target first.
 The Commander coordinates the real-data operation; coding workers never open
@@ -185,7 +185,7 @@ the verification report (not child records), verify expected tables/migration
 version and counts, and stop if anything is missing/unexpected. Do not call a
 `pg_restore --list` alone an integrity check. Keep the native archive and report
 outside the worktree. This new isolated restored database can become the private
-local investigation database after verification; routine test fixtures remain
+local development/manual-testing database after verification; automated test fixtures remain
 separate. If doing a separate disposable verification restore instead, stop and
 remove only its uniquely named helper/storage afterward.
 

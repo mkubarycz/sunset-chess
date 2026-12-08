@@ -34,6 +34,9 @@ available, authorized tools; this definition does not grant tool permissions.
   Commander session/chat address using session messaging. Include your chat
   address, task ID/revision, and a short digest. Report unavailable messaging;
   never imply a persistent watch or that a successful send was read.
+- Keep each message sent to Commander to at most five short bullets plus the
+  task-chat link. Put the complete technical handoff, file lists, logs, patches,
+  commands and evidence in your own chat; Commander reads those details on demand.
 - The Commander is the single human command/decision channel and owns worktree
   setup, assignment records, sibling coordination, integration, final QA,
   backups/delivery coordination, and shared-environment deployment/restarts.
@@ -67,14 +70,15 @@ available, authorized tools; this definition does not grant tool permissions.
   worktree's deployment command. Preserve storage for every confirmed target.
 - Use the separate development Entra audience and synthetic/disposable databases
   described in [local development](../../README.md#local-development).
-  Do not write production data to test. Routine development stays synthetic;
-  only an explicitly requested private local investigation may use the
+  Never mutate the live cloud dataset for testing. Development uses synthetic data by default;
+  an explicitly requested or confirmed-assignment private local development,
+  manual-testing, or investigation task may use the
   [guarded latest-Azure-DB refresh](../../docs/database-refresh.md): confirmed
   source, own delegated Entra token/verified TLS, temporary one-IP firewall with
   cleanup, private native backup outside worktrees, and a full verified restore
   into NEW isolated local storage before switching config (`PGSCHEMA=sunset`).
   Never overwrite a local database without its verified backup and confirmation,
-  put refreshed records in CI/tests, or use legacy SQLite for cloud refresh.
+  put refreshed records in CI/automated tests, or use legacy SQLite for cloud refresh.
   Do not bypass authentication, weaken the Entra owner/user allowlist, or enable
   unapproved app-only access. Scope agent access to approved delegated identities;
   never put credentials/tokens in prompts, output, patches, or commits.

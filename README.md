@@ -53,8 +53,9 @@ Git-ignored `.env` and supply a **separate development Entra registration** with
 the web callback `http://localhost:4180/auth/callback`. Generate the session key
 with `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"`.
 Use a random hexadecimal PostgreSQL development password in both connection
-URLs. Routine development and every automated test use synthetic/disposable
-data. Only an explicitly requested, private local investigation may use a
+URLs. Development uses synthetic data by default; every automated test uses
+synthetic/disposable data. An explicitly requested or confirmed-assignment
+private local development, manual-testing, or investigation task may use a
 [guarded Azure database refresh](docs/database-refresh.md). Never copy cloud
 client secrets, upload the refresh, or connect tests to it.
 

@@ -27,9 +27,9 @@ The Azure subscription is still development/evaluation, not production licensing
    The Commander owns backup/target approval and cloud delivery; workers do not
    deploy shared services.
 4. Follow [local development](../README.md#local-development), using the separate
-   development Entra audience and synthetic data. A
-   [private Azure DB refresh](database-refresh.md) is only for an explicitly
-   requested local investigation, never routine tests.
+   development Entra audience and synthetic data by default. An explicitly
+   requested or confirmed-assignment [private Azure DB refresh](database-refresh.md)
+   can support local development/manual testing; automated tests stay synthetic.
 5. Run `npm ci`, `npm run test:local -- --maxWorkers=2`, `npm run build`, and
    `npm run lint`, sequentially; then `npm audit --omit=dev --audit-level=high`.
    Test URLs must name an explicitly disposable loopback PostgreSQL instance,

@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { z } from 'zod';
+import { reconcileAppEgressRules } from './deploy-azure-firewall.js';
+import { isRequestedReleaseReady, releaseAppSchema, revisionSchema } from './release-azure.js';
 
 const config = z.object({
   subscriptionId: z.string().uuid(),
@@ -46,6 +48,8 @@ const domain = azure([
 const origin = `https://${config.application}.${domain}`;
 const registry = azure(['acr', 'show', '-g', config.resourceGroup, '-n', config.registry], 'loginServer');
 const tag = new Date().toISOString().replaceAll(/[-:.]/g, '').toLowerCase();
+const revisionSuffix = `manual-${tag}`;
+const revisionName = `${config.application}--${revisionSuffix}`;
 const existingImage = argument('--image');
 if (existingImage && !existingImage.startsWith(`${registry}/sunset-chess:`)) {
   throw new Error('An existing image must belong to this deployment registry and repository.');
@@ -61,6 +65,7 @@ const runtimeSchema = z.object({
     }).passthrough(),
     template: z.object({
       containers: z.array(z.object({ image: z.string() }).passthrough()).min(1),
+      revisionSuffix: z.string().optional(),
     }).passthrough(),
   }).passthrough(),
 }).passthrough();
@@ -86,6 +91,7 @@ if (!existingImage) {
 
 if (initialRuntime) {
   initialRuntime.properties.template.containers[0].image = image;
+  initialRuntime.properties.template.revisionSuffix = revisionSuffix;
   const directory = mkdtempSync(join(tmpdir(), 'sunset-azure-deployment-'));
   const path = join(directory, 'runtime.json');
   try {
@@ -99,15 +105,16 @@ if (initialRuntime) {
     rmdirSync(directory);
   }
 } else {
-  const currentEnvironment = azure([
+  const current = z.object({ environmentId: z.string(), mode: z.string() }).parse(JSON.parse(azure([
     'containerapp', 'show', '-g', config.resourceGroup, '-n', config.application,
-  ], 'properties.managedEnvironmentId');
-  if (currentEnvironment.toLowerCase() !== environmentId.toLowerCase()) {
+  ], '{environmentId:properties.managedEnvironmentId,mode:properties.configuration.activeRevisionsMode}', 'json')));
+  if (current.environmentId.toLowerCase() !== environmentId.toLowerCase()) {
     throw new Error('Existing application belongs to another environment.');
   }
+  if (current.mode !== 'Single') throw new Error('Manual recovery requires the existing single-revision app.');
   azure([
     'containerapp', 'update', '-g', config.resourceGroup, '-n', config.application,
-    '--image', image, '--no-wait',
+    '--image', image, '--revision-suffix', revisionSuffix, '--no-wait',
   ]);
 }
 
@@ -128,51 +135,45 @@ const existingRules = z.array(z.object({
   'postgres', 'flexible-server', 'firewall-rule', 'list',
   '-g', config.resourceGroup, '-n', config.postgresServer,
 ], undefined, 'json')));
-const firewallChanges = addresses.map((address, index) => ({
-  type: 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules',
-  apiVersion: '2024-08-01',
-  name: `${config.postgresServer}/sunset-app-egress-${index + 1}`,
-  properties: { startIpAddress: address, endIpAddress: address },
-})).filter((rule, index) => !existingRules.some((existing) =>
-  existing.name === `sunset-app-egress-${index + 1}`
-  && existing.startIpAddress === rule.properties.startIpAddress
-  && existing.endIpAddress === rule.properties.endIpAddress));
-console.log(`Applying ${firewallChanges.length} changed egress rules (${addresses.length} allowed IPs).`);
-if (firewallChanges.length) {
-const firewallDirectory = mkdtempSync(join(tmpdir(), 'sunset-azure-firewall-'));
-const firewallPath = join(firewallDirectory, 'firewall.json');
-try {
-  writeFileSync(firewallPath, JSON.stringify({
-    $schema: 'https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#',
-    contentVersion: '1.0.0.0',
-    resources: firewallChanges,
-  }), { mode: 0o600, flag: 'wx' });
-  azure([
-    'deployment', 'group', 'create', '-g', config.resourceGroup,
-    '--name', 'sunset-chess-egress', '--mode', 'Incremental', '--template-file', firewallPath,
-  ]);
-} finally {
-  rmSync(firewallPath, { force: true });
-  rmdirSync(firewallDirectory);
-}
-}
+reconcileAppEgressRules(config.postgresServer, addresses, existingRules, {
+  apply: (firewallChanges) => {
+    console.log(`Applying ${firewallChanges.length} changed egress rules (${addresses.length} allowed IPs).`);
+    const firewallDirectory = mkdtempSync(join(tmpdir(), 'sunset-azure-firewall-'));
+    const firewallPath = join(firewallDirectory, 'firewall.json');
+    try {
+      writeFileSync(firewallPath, JSON.stringify({
+        $schema: 'https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#',
+        contentVersion: '1.0.0.0',
+        resources: firewallChanges,
+      }), { mode: 0o600, flag: 'wx' });
+      azure([
+        'deployment', 'group', 'create', '-g', config.resourceGroup,
+        '--name', 'sunset-chess-egress', '--mode', 'Incremental', '--template-file', firewallPath,
+      ]);
+    } finally {
+      rmSync(firewallPath, { force: true });
+      rmdirSync(firewallDirectory);
+    }
+  },
+  remove: (name) => {
+    console.log(`Removing obsolete application egress rule ${name}.`);
+    azure([
+      'postgres', 'flexible-server', 'firewall-rule', 'delete',
+      '-g', config.resourceGroup, '-n', config.postgresServer, '--rule-name', name, '--yes',
+    ]);
+  },
+});
 
 for (let attempt = 0; attempt < 80; attempt += 1) {
-  const revisions = z.array(z.object({
-    name: z.string(),
-    properties: z.object({
-      active: z.boolean(),
-      healthState: z.string(),
-      template: z.object({ containers: z.array(z.object({ image: z.string() })) }),
-    }),
-  })).parse(JSON.parse(azure([
+  const app = releaseAppSchema.parse(JSON.parse(azure([
+    'containerapp', 'show', '-g', config.resourceGroup, '-n', config.application,
+  ], '{environmentId:properties.managedEnvironmentId,fqdn:properties.configuration.ingress.fqdn,mode:properties.configuration.activeRevisionsMode,latestReady:properties.latestReadyRevisionName,traffic:properties.configuration.ingress.traffic,containers:properties.template.containers[].{name:name,image:image}}', 'json')));
+  const revisions = z.array(revisionSchema).parse(JSON.parse(azure([
     'containerapp', 'revision', 'list', '-g', config.resourceGroup, '-n', config.application,
   ], undefined, 'json')));
-  const ready = revisions.find(({ properties }) => properties.active
-    && properties.healthState === 'Healthy'
-    && properties.template.containers.some((container) => container.image === image));
+  const ready = revisions.find((revision) => isRequestedReleaseReady(app, revision, image, revisionName));
   if (!ready) {
-    console.log('Waiting for the requested image revision to become active and healthy.');
+    console.log('Waiting for the requested image/revision to be active, healthy, latest-ready, and serving all traffic.');
     await setTimeout(5000);
     continue;
   }
