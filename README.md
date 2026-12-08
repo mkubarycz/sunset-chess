@@ -5,8 +5,10 @@ HTTP/MCP control plane. Camera frames remain in the browser.
 
 ## Azure evaluation and isolated development
 
-The private evaluation URL is
+The current Azure-generated evaluation URL is
 <https://sunset-chess-online.thankfulsmoke-f2b8c401.northcentralus.azurecontainerapps.io>.
+The selected canonical URL is <https://sunsetchess.beachhousecoding.com>, pending
+DNS delegation, TLS binding, and the coordinated runtime/Entra cutover.
 [azure.json](azure.json) identifies the subscription, tenant, application, managed
 identity, registry, and PostgreSQL database. The application uses North Central
 US consumption hosting; its PostgreSQL 16 B1ms database uses Central US because
@@ -45,6 +47,42 @@ There is no synchronization back to either legacy local instance.
   password authentication disabled, and only explicit egress IP firewall rules.
   Azure retains managed backups for seven days. The browser has no database
   credentials.
+
+### Custom domain and portable image
+
+The app remains **Sunset Chess**. The image has no production hostname or domain
+build argument: browser API/navigation URLs are relative, and session/login
+cookies are host-only (`__Host-` cookies over HTTPS, with no `Domain` attribute).
+The same image can run behind another domain without rebuilding.
+
+`azure.json`'s `publicOrigin` is the canonical HTTPS deployment origin. Configure
+the Container App's plain `SUNSET_CHESS_PUBLIC_ORIGIN` runtime setting to match,
+and register exactly `<publicOrigin>/auth/callback` in the cloud Entra web app.
+This trusted configuration is necessary for Entra's exact redirect URI and
+Host/CSRF checks; deriving authentication URLs from arbitrary `Host` or
+`X-Forwarded-Host` headers would weaken those protections. Only the canonical
+authority is accepted publicly; loopback health probes remain supported.
+Local development keeps its separate loopback origin and Entra audience.
+
+Both deployment helpers validate the runtime/config origin match before a build
+or deployment write and probe the configured origin without following redirects.
+They never silently fall back to the generated Azure hostname. Image-only
+releases do not provision DNS/certificates or change runtime/Entra configuration;
+the Commander must complete that coordinated setup before releasing.
+
+Delegate the parent DNS zone `beachhousecoding.com` by replacing the registrar's
+nameservers with the four NS values assigned to that Azure DNS zone. The owner
+confirmed that the parent domain can start fresh; no child-zone delegation is
+used. In the parent zone, configure `sunsetchess` as a CNAME directly to the
+existing app's generated Azure FQDN, plus `asuid.sunsetchess` TXT using Azure's
+domain-verification value. Keep the root CAA record authorizing DigiCert.
+This changes DNS hosting, not domain ownership or Azure resource names.
+Azure Container Apps supports a
+[free automatically renewed managed TLS certificate](https://learn.microsoft.com/en-us/azure/container-apps/custom-domains-managed-certificates).
+Issuance/renewal require the correct DNS records, a running app reachable for
+certificate validation, and DigiCert authorization (`0 issue digicert.com`) if
+CAA restrictions apply. Bind and verify the certificate before the runtime and
+Entra cutover; keep the DNS/validation requirements in place for renewal.
 
 ### Local development
 

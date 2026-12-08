@@ -8,7 +8,8 @@ import { reconcileAppEgressRules } from './deploy-azure-firewall.js';
 import { privateRuntimeConfigPath } from './deploy-azure-runtime-config.js';
 import { isRequestedReleaseReady } from './release-azure.js';
 
-vi.mock('node:child_process', () => ({ execFileSync: vi.fn() }));
+const command = vi.hoisted(() => vi.fn<(file: string, args: string[]) => string>());
+vi.mock('node:child_process', () => ({ execFileSync: command }));
 vi.mock('node:fs', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs')>();
   return { ...original, readFileSync: vi.fn(original.readFileSync) };
@@ -96,6 +97,7 @@ describe('manual runtime configuration build-context guard', () => {
       subscriptionId: '11111111-1111-4111-8111-111111111111',
       tenantId: '22222222-2222-4222-8222-222222222222',
       resourceGroup: 'synthetic-group', application: 'synthetic-app', environment: 'synthetic-env',
+      publicOrigin: 'https://chess.example.test',
       registry: 'syntheticregistry', postgresServer: 'synthetic-postgres',
     }));
     const context = resolve(import.meta.dirname, '..');
@@ -159,12 +161,106 @@ describe('manual Azure deployment firewall reconciliation', () => {
 });
 
 describe('manual Azure recovery readiness', () => {
+  it('preserves nullable ARM environment fields through initial runtime preflight and create payload', async () => {
+    vi.resetModules();
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const config = {
+      subscriptionId: '11111111-1111-4111-8111-111111111111',
+      tenantId: '22222222-2222-4222-8222-222222222222',
+      resourceGroup: 'synthetic-group', application: 'synthetic-app', environment: 'synthetic-env',
+      registry: 'syntheticregistry', postgresServer: 'synthetic-postgres',
+      publicOrigin: 'https://chess.example.test',
+    };
+    const runtime = {
+      name: config.application,
+      properties: {
+        managedEnvironmentId: '/synthetic',
+        configuration: { ingress: { external: true, allowInsecure: false, targetPort: 4175 } },
+        template: {
+          containers: [{
+            name: 'web', image: 'registry.azurecr.io/sunset-chess:old',
+            env: [
+              { name: 'SUNSET_CHESS_PUBLIC_ORIGIN', value: config.publicOrigin, secretRef: null },
+              { name: 'ENTRA_CLIENT_SECRET', value: null, secretRef: 'synthetic-secret' },
+            ],
+          }],
+        },
+      },
+    };
+    const { external } = runtimeFixture();
+    writeFileSync(external, JSON.stringify(runtime), { mode: 0o600 });
+    const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    vi.mocked(readFileSync).mockImplementation((path, options) => {
+      if (path instanceof URL && path.pathname.endsWith('/azure.json')) return JSON.stringify(config);
+      if (path === realpathSync(external)) return actualFs.readFileSync(path, options);
+      throw new Error('Unexpected configuration file read');
+    });
+    const image = 'registry.azurecr.io/sunset-chess:synthetic';
+    const stop = new Error('Synthetic stop after capturing create payload');
+    const payloads: unknown[] = [];
+    command.mockImplementation((_file, args) => {
+      const request = args.join(' ');
+      if (request.startsWith('account show ')) return config.tenantId;
+      if (request.startsWith('containerapp env show ')) return '/synthetic';
+      if (request.startsWith('acr show ')) return 'registry.azurecr.io';
+      if (request.startsWith('containerapp create ')) {
+        const path = args[args.indexOf('--yaml') + 1];
+        payloads.push(JSON.parse(actualFs.readFileSync(path, 'utf8')));
+        throw stop;
+      }
+      throw new Error(`Unexpected synthetic command: ${request}`);
+    });
+    process.argv = ['node', 'scripts/deploy-azure.ts',
+      '--confirm-resource-group', config.resourceGroup, '--runtime-config', external, '--image', image];
+    await expect(import('./deploy-azure.js')).rejects.toBe(stop);
+    expect(payloads).toEqual([{
+      ...runtime,
+      properties: {
+        ...runtime.properties,
+        template: {
+          containers: [{ ...runtime.properties.template.containers[0], image }],
+          revisionSuffix: expect.stringMatching(/^manual-\d{8}t\d{9}z$/),
+        },
+      },
+    }]);
+  });
+
+  it('rejects a runtime origin mismatch before building or changing the app or firewall', async () => {
+    vi.resetModules();
+    const config = {
+      subscriptionId: '11111111-1111-4111-8111-111111111111',
+      tenantId: '22222222-2222-4222-8222-222222222222',
+      resourceGroup: 'synthetic-group', application: 'synthetic-app', environment: 'synthetic-env',
+      registry: 'syntheticregistry', postgresServer: 'synthetic-postgres',
+      publicOrigin: 'https://chess.example.test',
+    };
+    vi.mocked(readFileSync).mockReturnValue(JSON.stringify(config));
+    command.mockImplementation((_file, args) => {
+      const request = args.join(' ');
+      if (request.startsWith('account show ')) return config.tenantId;
+      if (request.startsWith('containerapp env show ')) return '/synthetic';
+      if (request.startsWith('acr show ')) return 'registry.azurecr.io';
+      if (request.startsWith('containerapp show ')) return JSON.stringify({
+        environmentId: '/synthetic', fqdn: 'old.example.azurecontainerapps.io', mode: 'Single',
+        latestReady: 'old', traffic: [{ latestRevision: true, weight: 100 }],
+        containers: [{ name: 'web', image: 'registry.azurecr.io/sunset-chess:synthetic' }],
+        publicOrigins: [{ value: 'https://old.example.test' }],
+      });
+      throw new Error(`Unexpected synthetic command: ${request}`);
+    });
+    process.argv = ['node', 'scripts/deploy-azure.ts',
+      '--confirm-resource-group', config.resourceGroup];
+    await expect(import('./deploy-azure.js')).rejects.toThrow(/matching azure.json/);
+    expect(command.mock.calls.every(([file, args]) => file === 'az' && args.includes('show'))).toBe(true);
+  });
+
   it('requires its exact manual revision to be latest-ready and serving all traffic', () => {
     const image = 'registry.azurecr.io/sunset-chess:synthetic';
     const revisionName = 'sunset--manual-synthetic';
     const containers = [{ name: 'web', image }];
     const app = {
       environmentId: '/synthetic', fqdn: 'example.invalid', mode: 'Single',
+      publicOrigins: [{ value: 'https://chess.example.test' }],
       latestReady: revisionName, containers, traffic: [{ revisionName, weight: 100 }],
     };
     const revision = {

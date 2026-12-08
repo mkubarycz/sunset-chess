@@ -7,13 +7,17 @@ import { setTimeout } from 'node:timers/promises';
 import { z } from 'zod';
 import { reconcileAppEgressRules } from './deploy-azure-firewall.js';
 import { privateRuntimeConfigPath } from './deploy-azure-runtime-config.js';
-import { isRequestedReleaseReady, releaseAppSchema, revisionSchema } from './release-azure.js';
+import {
+  isRequestedReleaseReady, publicOriginSchema, releaseAppQuery, releaseAppSchema,
+  revisionSchema, verifyRuntimePublicOrigin,
+} from './release-azure.js';
 
 const config = z.object({
   subscriptionId: z.string().uuid(),
   tenantId: z.string().uuid(),
   resourceGroup: z.string().min(1),
   application: z.string().min(1),
+  publicOrigin: publicOriginSchema,
   environment: z.string().min(1),
   registry: z.string().min(1),
   postgresServer: z.string().min(1),
@@ -46,10 +50,7 @@ if (tenant !== config.tenantId) throw new Error('Azure subscription tenant does 
 const environmentId = azure([
   'containerapp', 'env', 'show', '-g', config.resourceGroup, '-n', config.environment,
 ], 'id');
-const domain = azure([
-  'containerapp', 'env', 'show', '-g', config.resourceGroup, '-n', config.environment,
-], 'properties.defaultDomain');
-const origin = `https://${config.application}.${domain}`;
+const origin = config.publicOrigin;
 const registry = azure(['acr', 'show', '-g', config.resourceGroup, '-n', config.registry], 'loginServer');
 const tag = new Date().toISOString().replaceAll(/[-:.]/g, '').toLowerCase();
 const revisionSuffix = `manual-${tag}`;
@@ -67,18 +68,35 @@ const runtimeSchema = z.object({
       ingress: z.object({ external: z.literal(true), allowInsecure: z.literal(false) }).passthrough(),
     }).passthrough(),
     template: z.object({
-      containers: z.array(z.object({ image: z.string() }).passthrough()).min(1),
+      containers: z.array(z.object({
+        image: z.string(),
+        env: z.array(z.object({
+          name: z.string(), value: z.string().nullish(), secretRef: z.string().nullish(),
+        })).optional(),
+      }).passthrough()).min(1),
       revisionSuffix: z.string().optional(),
     }).passthrough(),
   }).passthrough(),
 }).passthrough();
 let initialRuntime: z.infer<typeof runtimeSchema> | undefined;
+const readApp = () => releaseAppSchema.parse(JSON.parse(azure([
+  'containerapp', 'show', '-g', config.resourceGroup, '-n', config.application,
+], releaseAppQuery, 'json')));
 if (runtimePath) {
   initialRuntime = runtimeSchema.parse(JSON.parse(readFileSync(runtimePath, 'utf8')));
   if (initialRuntime.name !== config.application
     || initialRuntime.properties.managedEnvironmentId.toLowerCase() !== environmentId.toLowerCase()) {
     throw new Error('Initial runtime configuration targets another application or environment.');
   }
+  verifyRuntimePublicOrigin(origin, initialRuntime.properties.template.containers[0].env
+    ?.filter(({ name }) => name === 'SUNSET_CHESS_PUBLIC_ORIGIN'));
+} else {
+  const current = readApp();
+  if (current.environmentId.toLowerCase() !== environmentId.toLowerCase()) {
+    throw new Error('Existing application belongs to another environment.');
+  }
+  if (current.mode !== 'Single') throw new Error('Manual recovery requires the existing single-revision app.');
+  verifyRuntimePublicOrigin(origin, current.publicOrigins);
 }
 
 console.log(`Deploying ${image} to ${origin}; subscription ${config.subscriptionId}.`);
@@ -105,13 +123,6 @@ if (initialRuntime) {
     rmdirSync(directory);
   }
 } else {
-  const current = z.object({ environmentId: z.string(), mode: z.string() }).parse(JSON.parse(azure([
-    'containerapp', 'show', '-g', config.resourceGroup, '-n', config.application,
-  ], '{environmentId:properties.managedEnvironmentId,mode:properties.configuration.activeRevisionsMode}', 'json')));
-  if (current.environmentId.toLowerCase() !== environmentId.toLowerCase()) {
-    throw new Error('Existing application belongs to another environment.');
-  }
-  if (current.mode !== 'Single') throw new Error('Manual recovery requires the existing single-revision app.');
   azure([
     'containerapp', 'update', '-g', config.resourceGroup, '-n', config.application,
     '--image', image, '--revision-suffix', revisionSuffix, '--no-wait',
@@ -165,9 +176,8 @@ reconcileAppEgressRules(config.postgresServer, addresses, existingRules, {
 });
 
 for (let attempt = 0; attempt < 80; attempt += 1) {
-  const app = releaseAppSchema.parse(JSON.parse(azure([
-    'containerapp', 'show', '-g', config.resourceGroup, '-n', config.application,
-  ], '{environmentId:properties.managedEnvironmentId,fqdn:properties.configuration.ingress.fqdn,mode:properties.configuration.activeRevisionsMode,latestReady:properties.latestReadyRevisionName,traffic:properties.configuration.ingress.traffic,containers:properties.template.containers[].{name:name,image:image}}', 'json')));
+  const app = readApp();
+  verifyRuntimePublicOrigin(origin, app.publicOrigins);
   const revisions = z.array(revisionSchema).parse(JSON.parse(azure([
     'containerapp', 'revision', 'list', '-g', config.resourceGroup, '-n', config.application,
   ], undefined, 'json')));
@@ -178,7 +188,9 @@ for (let attempt = 0; attempt < 80; attempt += 1) {
     continue;
   }
   try {
-    const response = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(10_000) });
+    const response = await fetch(`${origin}/health`, {
+      signal: AbortSignal.timeout(10_000), redirect: 'error',
+    });
     const body: unknown = response.ok ? await response.json() : null;
     if (response.ok && z.object({ ok: z.literal(true) }).safeParse(body).success) {
       console.log(JSON.stringify({ url: origin, healthy: true, image, revision: ready.name }));

@@ -122,10 +122,30 @@ Existing identity, secrets, database, ingress, and firewall stay unchanged.
 The app must already be in single-revision mode with exactly one container;
 unexpected topology fails rather than silently changing it.
 
+`azure.json` must contain the canonical HTTPS `publicOrigin`. Before building or
+updating the image, the tooling checks that the existing container has exactly
+one plain `SUNSET_CHESS_PUBLIC_ORIGIN` runtime setting matching that origin.
+Missing, invalid, secret-referenced, or mismatched origins fail closed; an
+invalid custom origin never falls back to the generated Azure FQDN.
+The same check is repeated while waiting for readiness. Only this nonsecret
+origin setting is selected from the runtime environment; no secret-listing
+permission is added. Normal releases remain image-only, database/firewall-free.
+The manual recovery helper uses the same origin validation/probe destination,
+including validation of an explicitly supplied initial runtime file.
+
+The Commander must configure DNS delegation/records, bind a valid managed TLS
+certificate, and coordinate the exact Entra web callback
+`<publicOrigin>/auth/callback` and matching runtime origin **before** the release.
+See [custom domain setup](../README.md#custom-domain-and-portable-image).
+The portable container is not rebuilt for a domain change, and no hostname is
+passed as a Docker build argument.
+
 Release runs are serialized and never cancel an in-progress deployment.
 Completion requires the exact digest in the requested active, healthy,
 latest-ready revision serving 100% of traffic **and** live `/health` matching
-the product version and full source SHA. A healthy old revision is insufficient.
+the product version and full source SHA at the configured canonical origin.
+HTTPS probes reject redirects rather than verifying another hostname.
+A healthy old revision is insufficient.
 Revision suffixes include the GitHub run ID and attempt, so a retried workflow
 does not collide with an earlier failed revision of the same source commit.
 The pipeline does not migrate or access the real database and never

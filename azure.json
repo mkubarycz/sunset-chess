@@ -3,6 +3,7 @@
   "tenantId": "f3fd9065-a1e6-491e-959a-c53386be12df",
   "resourceGroup": "rg-sunset-chess-online-eastus",
   "application": "sunset-chess-online",
+  "publicOrigin": "https://sunsetchess.beachhousecoding.com",
   "environment": "sunset-chess-online-env",
   "registry": "sunsetchessonline20261207",
   "identity": "sunset-chess-online-identity",

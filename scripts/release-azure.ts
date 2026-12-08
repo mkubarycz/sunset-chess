@@ -7,9 +7,19 @@ import { z } from 'zod';
 import { verifyReleaseSource } from './release-guard.js';
 
 const containerSchema = z.object({ name: z.string(), image: z.string() });
+const originSettingSchema = z.object({
+  value: z.string().nullish(), secretRef: z.string().nullish(),
+});
+export const publicOriginSchema = z.string().refine((value) => {
+  const url = URL.parse(value);
+  return url?.protocol === 'https:' && (value === url.origin || value === `${url.origin}/`);
+}, 'publicOrigin must be a canonical HTTPS origin without credentials, path, query, or fragment.')
+  .transform((value) => new URL(value).origin);
+export const releaseAppQuery = "{environmentId:properties.managedEnvironmentId,fqdn:properties.configuration.ingress.fqdn,publicOrigins:properties.template.containers[0].env[?name=='SUNSET_CHESS_PUBLIC_ORIGIN'].{value:value,secretRef:secretRef},mode:properties.configuration.activeRevisionsMode,latestReady:properties.latestReadyRevisionName,traffic:properties.configuration.ingress.traffic,containers:properties.template.containers[].{name:name,image:image}}";
 export const releaseAppSchema = z.object({
   environmentId: z.string(),
   fqdn: z.string(),
+  publicOrigins: z.array(originSettingSchema).nullable(),
   mode: z.string(),
   latestReady: z.string().nullable(),
   traffic: z.array(z.object({
@@ -24,6 +34,18 @@ export const revisionSchema = z.object({
     template: z.object({ containers: z.array(containerSchema).length(1) }),
   }),
 });
+
+export function verifyRuntimePublicOrigin(
+  expected: string,
+  settings: z.infer<typeof originSettingSchema>[] | null | undefined,
+) {
+  const origin = publicOriginSchema.parse(expected);
+  if (settings?.length !== 1 || settings[0].secretRef
+    || publicOriginSchema.parse(settings[0].value) !== origin) {
+    throw new Error('Runtime SUNSET_CHESS_PUBLIC_ORIGIN must be one plain HTTPS origin matching azure.json publicOrigin; no configuration is changed.');
+  }
+  return origin;
+}
 
 export function releaseRevisionSuffix(version: string, sha: string, runId: string, attempt: string) {
   if (!/^[1-9]\d*$/.test(runId) || !/^[1-9]\d*$/.test(attempt)) {
@@ -51,10 +73,11 @@ export function isRequestedReleaseReady(
       && (route.latestRevision === true || route.revisionName === revisionName));
 }
 
-async function deployRelease() {
+export async function deployRelease() {
   const config = z.object({
     subscriptionId: z.string().uuid(), tenantId: z.string().uuid(),
     resourceGroup: z.string(), application: z.string(), environment: z.string(), registry: z.string(),
+    publicOrigin: publicOriginSchema,
   }).parse(JSON.parse(readFileSync(new URL('../azure.json', import.meta.url), 'utf8')));
   const confirmIndex = process.argv.indexOf('--confirm-resource-group');
   if (confirmIndex < 0 || process.argv[confirmIndex + 1] !== config.resourceGroup) {
@@ -83,13 +106,13 @@ async function deployRelease() {
   const appArgs = ['-g', config.resourceGroup, '-n', config.application];
   const readApp = () => releaseAppSchema.parse(JSON.parse(azure([
     'containerapp', 'show', ...appArgs, '--query',
-    '{environmentId:properties.managedEnvironmentId,fqdn:properties.configuration.ingress.fqdn,mode:properties.configuration.activeRevisionsMode,latestReady:properties.latestReadyRevisionName,traffic:properties.configuration.ingress.traffic,containers:properties.template.containers[].{name:name,image:image}}',
+    releaseAppQuery,
   ])));
   const before = readApp();
   if (before.environmentId.toLowerCase() !== environmentId.toLowerCase() || before.mode !== 'Single') {
     throw new Error('Expected the existing single-revision app in the configured environment; no configuration is changed.');
   }
-  const origin = `https://${before.fqdn}`;
+  const origin = verifyRuntimePublicOrigin(config.publicOrigin, before.publicOrigins);
   const suffix = releaseRevisionSuffix(
     version, sha, process.env.GITHUB_RUN_ID ?? '', process.env.GITHUB_RUN_ATTEMPT ?? '',
   );
@@ -118,6 +141,7 @@ async function deployRelease() {
   ]);
   for (let attempt = 0; attempt < 80; attempt++) {
     const app = readApp();
+    verifyRuntimePublicOrigin(origin, app.publicOrigins);
     const revisions = z.array(revisionSchema).parse(JSON.parse(azure([
       'containerapp', 'revision', 'list', ...appArgs,
       '--query', '[].{name:name,properties:{active:properties.active,healthState:properties.healthState,template:{containers:properties.template.containers[].{name:name,image:image}}}}',
@@ -125,7 +149,9 @@ async function deployRelease() {
     const revision = revisions.find(({ name }) => name === revisionName);
     if (revision && isRequestedReleaseReady(app, revision, image, revisionName)) {
       try {
-        const response = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(10_000) });
+        const response = await fetch(`${origin}/health`, {
+          signal: AbortSignal.timeout(10_000), redirect: 'error',
+        });
         const body: unknown = response.ok ? await response.json() : null;
         if (response.ok && z.object({
           ok: z.literal(true), version: z.literal(version), revision: z.literal(sha),
