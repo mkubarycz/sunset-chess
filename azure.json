@@ -12,5 +12,21 @@
   "postgresSchema": "sunset",
   "postgresRole": "sunset_chess_app",
   "clientId": "4806532f-24c4-4f98-8e13-ae36f08bdb73",
-  "agentClientId": "1e93a6ac-252c-4d4f-a367-dc737cb8980a"
+  "agentClientId": "1e93a6ac-252c-4d4f-a367-dc737cb8980a",
+  "managedBackup": {
+    "location": "centralus",
+    "vault": "sunset-chess-backup-central",
+    "policy": "postgres-weekly-v1",
+    "instance": "sunset-chess-pg-central-20261207",
+    "restoreStorageAccount": "sunsetchessrestore202612",
+    "restoreContainer": "managed-exports",
+    "weeklyInterval": "R/2026-12-13T04:00:00Z/P1W",
+    "retentionDays": 35,
+    "exportRetentionDays": 7,
+    "storagePublicNetworkAccess": "Enabled",
+    "allowCrossTenantReplication": true,
+    "copyScope": "FromAnyStorageAccount",
+    "allowBlobPublicAccess": false,
+    "allowSharedKeyAccess": false
+  }
 }

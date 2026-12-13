@@ -33,7 +33,7 @@ describe('Leaderboard', () => {
   })
 
   it('keeps record colors above 4.5:1 contrast on normal and highlighted dark surfaces', () => {
-    const css = readFileSync('src/App.css', 'utf8')
+    const css = readFileSync('public/page-shell.css', 'utf8') + readFileSync('src/App.css', 'utf8')
     const color = (name: string) => {
       const value = css.match(new RegExp(`--${name}:\\s*(#[\\da-f]{6})`, 'i'))?.[1]
       if (!value) throw new Error(`Missing theme color ${name}`)
@@ -96,7 +96,7 @@ describe('Leaderboard', () => {
     expect(screen.getByRole('button', { name: 'Alex, cohort A, 850 Elo, record: 0 wins, 0 draws, 0 losses' })).toBeInTheDocument()
     expect(screen.getByText(/Automatic pairing only matches players within the same cohort/)).toBeVisible()
     const style = document.createElement('style')
-    style.textContent = readFileSync('src/App.css', 'utf8')
+    style.textContent = readFileSync('public/page-shell.css', 'utf8') + readFileSync('src/App.css', 'utf8')
     document.head.append(style)
     try {
       const colors = ['A', 'B', 'C', 'D'].map((cohort) =>

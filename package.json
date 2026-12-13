@@ -1,7 +1,7 @@
 {
   "name": "sunset-chess",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -17,6 +17,8 @@
     "backup:database": "tsx --experimental-sqlite scripts/backup-database.ts",
     "deploy:docker": "docker compose --file compose.yaml up --build --detach --wait --wait-timeout 120",
     "deploy:azure": "tsx scripts/deploy-azure.ts",
+    "setup:managed-backup": "tsx scripts/setup-managed-backup.ts",
+    "refresh:local": "tsx scripts/refresh-local.ts",
     "lint": "eslint .",
     "typecheck:tests": "tsc -p tsconfig.test.json",
     "test": "vitest run",

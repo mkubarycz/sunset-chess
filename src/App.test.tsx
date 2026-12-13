@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { StrictMode, type ReactElement } from 'react'
+import * as ReactDOMClient from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App, {
   CAMERA_INACTIVITY_MS,
@@ -123,9 +124,16 @@ function setupCamera() {
   return { stream, track, getUserMedia, callbacks, context }
 }
 
+function cameraControl(name: string) {
+  const settings = screen.getByRole('button', { name: 'Settings' })
+  if (settings.getAttribute('aria-expanded') !== 'true') fireEvent.click(settings)
+  return within(screen.getByRole('menu', { name: 'Settings' })).getByRole('button', { name })
+}
+
 function renderWithCamera(ui: ReactElement) {
   const view = render(ui)
-  fireEvent.click(screen.getByRole('button', { name: 'Start Camera' }))
+  fireEvent.click(cameraControl('Start Camera'))
+  fireEvent.keyDown(document, { key: 'Escape' })
   return view
 }
 
@@ -171,21 +179,163 @@ describe('scanner and player producer', () => {
       gamesPollIntervalMs: 60_000,
     })
 
+    it('keeps User dashboards readable while removing mutation controls and active Admin editors on demotion', async () => {
+      const camera = setupCamera()
+      const worker = new FakeWorker()
+      window.history.replaceState(null, '', '/?view=session-4')
+      const game = {
+        id: 8, tableNumber: 1, createdAt: '2026-10-02T13:00:00.000Z',
+        eventId: 4, result: null, finishedAt: null, blackPlayerId: 1000, whitePlayerId: 1001,
+        blackPlayer: { id: 1000, name: 'Alice', rating: 700 },
+        whitePlayer: { id: 1001, name: 'Bob', rating: 700 },
+      }
+      const props = {
+        ...dashboardProps(),
+        fetchGames: vi.fn().mockResolvedValue([game]),
+        workerFactory: () => worker as unknown as Worker,
+        canReviewAccess: true,
+      }
+      const view = render(<App {...props} canWrite={false} />)
+      await screen.findByRole('heading', { name: 'Session Standings' })
+      const expectReadOnly = () => {
+        const settings = screen.getByRole('button', { name: 'Settings' })
+        if (settings.getAttribute('aria-expanded') !== 'true') fireEvent.click(settings)
+        for (const name of ['Start Camera', 'Add player to session', 'Add empty game',
+          `Configure ${session.name}`, 'Delete empty session']) {
+          expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+        }
+        expect(screen.queryByText('Read-only access. An Admin can make changes.')).not.toBeInTheDocument()
+        expect(screen.queryByRole('checkbox', { name: /Show diagnostics/ })).not.toBeInTheDocument()
+        expect(screen.queryByLabelText('Camera debug tools')).not.toBeInTheDocument()
+        expect(screen.queryByLabelText('Scanner diagnostics')).not.toBeInTheDocument()
+        expect(screen.queryByLabelText('Tracking overlay legend')).not.toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: 'Record 10s tracking diagnostic' })).not.toBeInTheDocument()
+        fireEvent.keyDown(document, { key: 'Escape' })
+      }
+      expectReadOnly()
+      await userEvent.click(screen.getByRole('button', { name: 'Club Sessions' }))
+      expect(screen.queryByRole('menuitem', { name: 'Create New Session' })).not.toBeInTheDocument()
+      await userEvent.click(screen.getByRole('menuitem', { name: new RegExp(session.name) }))
+      await userEvent.click(screen.getByRole('button', { name: 'Settings' }))
+      expect(screen.queryByRole('menuitem', { name: 'Review access requests' })).not.toBeInTheDocument()
+      await userEvent.keyboard('{Escape}')
+      await userEvent.click(screen.getByRole('button', { name: 'Open details for Table 1' }))
+      const details = screen.getByRole('dialog', { name: 'Table 1 game details' })
+      expect(within(details).queryByRole('combobox')).not.toBeInTheDocument()
+      expect(within(details).queryByRole('button', { name: /Wins|Draw|Scan|Switch/ })).not.toBeInTheDocument()
+      await userEvent.click(within(details).getByRole('button', { name: 'Close game details' }))
+      view.rerender(<App {...props} canWrite />)
+      expect(screen.getByLabelText('Camera debug tools')).toBeVisible()
+      expect(within(screen.getByLabelText('Camera debug tools'))
+        .getByRole('button', { name: 'Record 10s tracking diagnostic' })).toBeInTheDocument()
+      const startCamera = cameraControl('Start Camera')
+      expect(screen.getByRole('checkbox', { name: /Show diagnostics/ })).toBeChecked()
+      await userEvent.click(startCamera)
+      await waitFor(() => expect(camera.getUserMedia).toHaveBeenCalledOnce())
+      await userEvent.click(screen.getByRole('button', { name: `Configure ${session.name}` }))
+      expect(screen.getByRole('dialog')).toBeVisible()
+      view.rerender(<App {...props} canWrite={false} />)
+      expectReadOnly()
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(camera.track.stop).toHaveBeenCalledOnce()
+      expect(vi.mocked(globalThis.fetch).mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true)
+    })
+
+    it('hides inherited enabled debug tools on initial User sign-in without clearing the saved Admin preference', async () => {
+      const preferences = localStorage.getItem('sunset-chess:preferences')
+      render(<App {...dashboardProps()} canWrite={false} />)
+      expect(await screen.findByRole('tab', { name: 'Leaderboard' })).toHaveAttribute('aria-selected', 'true')
+      await userEvent.click(screen.getByRole('button', { name: 'Settings' }))
+      expect(screen.queryByText('Read-only access. An Admin can make changes.')).not.toBeInTheDocument()
+      expect(screen.queryByRole('checkbox', { name: /Show diagnostics/ })).not.toBeInTheDocument()
+      expect(screen.queryByLabelText('Camera debug tools')).not.toBeInTheDocument()
+      expect(screen.queryByLabelText('Scanner diagnostics')).not.toBeInTheDocument()
+      expect(screen.queryByLabelText('Tracking overlay legend')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Record 10s tracking diagnostic' })).not.toBeInTheDocument()
+      expect(preferences).toContain('"showDebugTools":true')
+      expect(localStorage.getItem('sunset-chess:preferences')).toContain('"showDebugTools":true')
+    })
+
     beforeEach(() => {
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => new Response(
         JSON.stringify(String(input).includes('/sessions/') ? { games: [] } : { leaderboard: [] }), { status: 200 },
       ))
     })
 
+    it('combines archive and selected sessions in the third tab and remembers an explicit archive choice', async () => {
+      const props = dashboardProps()
+      const view = render(<App {...props} />)
+      const archiveTab = screen.getByRole('tab', { name: 'Club Sessions' })
+      const caret = screen.getByRole('button', { name: 'Club Sessions' })
+      expect(archiveTab.querySelector('svg')).toHaveAttribute('aria-hidden', 'true')
+      expect(archiveTab.parentElement).toContainElement(caret)
+      expect(archiveTab).not.toContainElement(caret)
+      await userEvent.click(archiveTab)
+      expect(await screen.findByRole('region', { name: 'All Club Sessions' })).toBeVisible()
+      await userEvent.click(screen.getByRole('tab', { name: 'Leaderboard' }))
+      await userEvent.keyboard('{End}')
+      expect(screen.getByRole('tab', { name: 'Club Sessions' })).toHaveFocus()
+      await userEvent.tab()
+      expect(caret).toHaveFocus()
+      await userEvent.keyboard('{ArrowDown}')
+      await userEvent.click(await screen.findByRole('menuitem', { name: new RegExp(session.name) }))
+      const selectedTab = screen.getByRole('tab', { name: session.name })
+      expect(screen.getAllByRole('tab')).toHaveLength(3)
+      expect(screen.getAllByRole('tab')[2]).toBe(selectedTab)
+      expect(selectedTab.querySelector('svg')).not.toBeInTheDocument()
+      expect(screen.queryByRole('tab', { name: 'Club Sessions' })).not.toBeInTheDocument()
+      expect(screen.getByRole('heading', { name: 'Session Standings' })).toBeVisible()
+      await userEvent.click(screen.getByRole('tab', { name: 'Recent Games' }))
+      await userEvent.click(selectedTab)
+      expect(screen.getByRole('heading', { name: 'Session Standings' })).toBeVisible()
+      await userEvent.click(caret)
+      await userEvent.click(screen.getByRole('menuitem', { name: 'Find Past Sessions' }))
+      expect(screen.getAllByRole('tab')[2]).toHaveAccessibleName('Club Sessions')
+      expect(screen.getByRole('region', { name: 'All Club Sessions' })).toBeVisible()
+      await userEvent.click(screen.getByRole('tab', { name: 'Leaderboard' }))
+      await userEvent.click(screen.getByRole('tab', { name: 'Club Sessions' }))
+      expect(screen.getByRole('region', { name: 'All Club Sessions' })).toBeVisible()
+      view.unmount()
+      render(<App {...props} />)
+      expect(await screen.findByRole('region', { name: 'All Club Sessions' })).toBeVisible()
+      expect(screen.getAllByRole('tab')).toHaveLength(3)
+      expect(screen.queryByRole('tab', { name: session.name })).not.toBeInTheDocument()
+    })
+
+    it('reuses session settings from the populated session header and restores focus there', async () => {
+      window.history.replaceState(null, '', '/?view=session-4')
+      const renameClubSession = vi.fn().mockResolvedValue({ ...session, name: 'Renamed Night', playerCount: 1 })
+      render(<App {...dashboardProps()} renameClubSession={renameClubSession}
+        fetchSessions={vi.fn().mockResolvedValue([{ ...session, playerCount: 1 }])} />)
+      const configure = await screen.findByRole('button', { name: `Configure ${session.name}` })
+      expect(configure.closest('.session-page-header')).toBeInTheDocument()
+      expect(screen.getByRole('tablist')).not.toContainElement(configure)
+      expect(screen.queryByRole('button', { name: 'Delete empty session' })).not.toBeInTheDocument()
+      await userEvent.click(configure)
+      const dialog = screen.getByRole('dialog')
+      const name = within(dialog).getByRole('textbox', { name: 'Session title' })
+      await userEvent.clear(name)
+      await userEvent.type(name, 'Renamed Night')
+      await userEvent.tab()
+      await waitFor(() => expect(renameClubSession).toHaveBeenCalledWith(4, 'Renamed Night'))
+      await userEvent.keyboard('{Escape}')
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Configure Renamed Night' })).toHaveFocus()
+      expect(screen.getAllByRole('tab')[2]).toHaveAccessibleName('Renamed Night')
+    })
+
     it('pushes tab navigation and restores views with browser Back and Forward', async () => {
       window.history.replaceState({ existing: 'preserved' }, '', '/?scanner=1#preview')
       const push = vi.spyOn(window.history, 'pushState')
       render(<App {...dashboardProps()} />)
-      const sessionTab = await screen.findByRole('tab', { name: session.name })
-      expect(new URL(window.location.href).searchParams.get('view')).toBe('leaderboard')
+      expect(screen.getAllByRole('tab').map((tab) => tab.textContent))
+        .toEqual(['Leaderboard', 'Recent Games', 'Club Sessions'])
+      await waitFor(() => expect(new URL(window.location.href).searchParams.get('view')).toBe('leaderboard'))
       await userEvent.click(screen.getByRole('tab', { name: 'Recent Games' }))
       expect(new URL(window.location.href).searchParams.get('view')).toBe('recent-games')
-      await userEvent.click(sessionTab)
+      await userEvent.click(screen.getByRole('button', { name: 'Club Sessions' }))
+      await userEvent.click(await screen.findByRole('menuitem', { name: new RegExp(session.name) }))
+      const sessionTab = screen.getByRole('tab', { name: session.name })
       expect(new URL(window.location.href).searchParams.get('view')).toBe('session-4')
       expect(new URL(window.location.href).searchParams.get('scanner')).toBe('1')
       expect(window.location.hash).toBe('#preview')
@@ -226,7 +376,6 @@ describe('scanner and player producer', () => {
       window.history.replaceState(null, '', '/?view=recent-games')
       const props = dashboardProps()
       const view = render(<App {...props} />)
-      await screen.findByRole('tab', { name: session.name })
       expect(screen.getByRole('tab', { name: 'Recent Games' })).toHaveAttribute('aria-selected', 'true')
       expect(screen.getByRole('heading', { name: 'Recent Games' })).toBeVisible()
       view.unmount()
@@ -239,16 +388,14 @@ describe('scanner and player producer', () => {
         version: 1, showDebugTools: true, selectedTab: 'recent-games', markerShape: 'square',
       }))
       render(<App {...dashboardProps()} />)
-      await screen.findByRole('tab', { name: session.name })
       expect(screen.getByRole('tab', { name: 'Recent Games' })).toHaveAttribute('aria-selected', 'true')
-      expect(new URL(window.location.href).searchParams.get('view')).toBe('recent-games')
+      await waitFor(() => expect(new URL(window.location.href).searchParams.get('view')).toBe('recent-games'))
     })
 
     it.each(['unknown', 'session-999', 'session-0', 'session-9007199254740992'])(
       'normalizes unavailable URLs with an explicit message (%s)', async (requested) => {
         window.history.replaceState(null, '', `/?view=${requested}`)
         render(<App {...dashboardProps()} />)
-        await screen.findByRole('tab', { name: session.name })
         await waitFor(() => expect(new URL(window.location.href).searchParams.get('view')).toBe('leaderboard'))
         expect(screen.getByRole('tab', { name: 'Leaderboard' })).toHaveAttribute('aria-selected', 'true')
         expect(screen.getByRole('alert', { name: 'Dashboard navigation error' }))
@@ -306,16 +453,18 @@ describe('scanner and player producer', () => {
       const past = { ...session, id: 2, name: 'Previous Club Night',
         active: false, closedAt: '2026-10-02T15:00:00.000Z' }
       render(<App {...dashboardProps()} fetchSessions={vi.fn().mockResolvedValue([past, session])} />)
-      await screen.findByRole('tab', { name: session.name })
       await userEvent.click(screen.getByRole('button', { name: 'Club Sessions' }))
+      const option = await screen.findByRole('menuitem', { name: /Previous Club Night/ })
       const menu = screen.getByRole('menu', { name: 'Club Sessions' })
-      const option = within(menu).getByRole('menuitem', { name: /Previous Club Night/ })
       expect(option).toHaveTextContent(new Date(past.createdAt).toLocaleString())
       expect(within(menu).getByRole('menuitem', { name: new RegExp(session.name) })).toHaveTextContent('Active')
       await userEvent.click(option)
       expect(await screen.findByRole('region', { name: `Past club session: ${past.name}` })).toBeVisible()
       expect(new URL(window.location.href).searchParams.get('view')).toBe('session-2')
-      await userEvent.click(screen.getByRole('tab', { name: session.name }))
+      expect(screen.getAllByRole('tab')).toHaveLength(3)
+      expect(screen.getAllByRole('tab')[2]).toHaveTextContent(past.name)
+      await userEvent.click(screen.getByRole('button', { name: 'Club Sessions' }))
+      await userEvent.click(screen.getByRole('menuitem', { name: new RegExp(session.name) }))
       act(() => window.history.back())
       expect(await screen.findByRole('region', { name: `Past club session: ${past.name}` })).toBeVisible()
     })
@@ -359,8 +508,8 @@ describe('scanner and player producer', () => {
 
     it('keeps the active session available and explains why creation is disabled', async () => {
       render(<App {...dashboardProps()} />)
-      await screen.findByRole('tab', { name: session.name })
       await userEvent.click(screen.getByRole('button', { name: 'Club Sessions' }))
+      await screen.findByRole('menuitem', { name: new RegExp(session.name) })
       expect(screen.getByRole('menuitem', { name: 'Create New Session' })).toBeDisabled()
       expect(screen.getByText('Close the active session before creating another.')).toBeVisible()
       await userEvent.click(screen.getByRole('menuitem', { name: new RegExp(session.name) }))
@@ -376,12 +525,14 @@ describe('scanner and player producer', () => {
       expect(screen.getByRole('menuitem', { name: 'Create New Session' })).toBeDisabled()
       expect(screen.getByText('Sessions unavailable. Use Retry club sessions below.')).toBeVisible()
       await userEvent.click(screen.getByRole('button', { name: 'Retry club sessions' }))
-      expect(await screen.findByRole('tab', { name: session.name })).toBeVisible()
+      await userEvent.click(screen.getByRole('button', { name: 'Club Sessions' }))
+      expect(await screen.findByRole('menuitem', { name: new RegExp(session.name) })).toBeVisible()
+      expect(screen.getByRole('tab', { name: 'Club Sessions' })).toBeVisible()
     })
 
     it('reports history failures without switching to a view the URL cannot preserve', async () => {
       render(<App {...dashboardProps()} />)
-      await screen.findByRole('tab', { name: session.name })
+      await waitFor(() => expect(new URL(window.location.href).searchParams.get('view')).toBe('leaderboard'))
       vi.spyOn(window.history, 'pushState').mockImplementation(() => { throw new Error('History unavailable') })
       await userEvent.click(screen.getByRole('tab', { name: 'Recent Games' }))
       expect(screen.getByRole('alert', { name: 'Dashboard navigation error' }))
@@ -402,7 +553,9 @@ describe('scanner and player producer', () => {
     await userEvent.click(screen.getByRole('tab', { name: 'Recent Games' }))
     await userEvent.click(screen.getByRole('tab', { name: 'Leaderboard' }))
     expect(camera.getUserMedia).not.toHaveBeenCalled()
-    await userEvent.click(screen.getByRole('button', { name: 'Start Camera' }))
+    expect(screen.getByRole('link', { name: 'Sunset Chess home' })).toHaveAttribute('href', '/')
+    expect(screen.queryByRole('button', { name: 'Start Camera' })).not.toBeInTheDocument()
+    await userEvent.click(cameraControl('Start Camera'))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
     const layer = screen.getByTestId('camera-interaction-layer')
     expect(layer).toHaveClass('is-hidden', 'fullscreen-camera-overlay')
@@ -442,7 +595,7 @@ describe('scanner and player producer', () => {
 
   it('forces the hidden camera layer visible during an explicit diagnostic recording', async () => {
     setupCamera()
-    renderWithCamera(<App />)
+    const view = renderWithCamera(<App />)
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
     const layer = screen.getByTestId('camera-interaction-layer')
     expect(layer).toHaveClass('is-hidden')
@@ -451,8 +604,14 @@ describe('scanner and player producer', () => {
 
     expect(layer).toHaveClass('is-visible')
     expect(within(layer).getByText('Recording diagnostic')).toBeInTheDocument()
+    expect(within(layer).getByLabelText('Tracking overlay legend')).toBeVisible()
     expect(document.querySelector('.dashboard')).toHaveAttribute('inert')
     expect(document.querySelector('video')).toBeInTheDocument()
+
+    view.rerender(<App canWrite={false} />)
+    expect(screen.queryByLabelText('Camera debug tools')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Tracking overlay legend')).not.toBeInTheDocument()
+    expect(layer).toHaveClass('is-hidden')
   })
 
   it('stays camera-free through StrictMode effect replay and starts once on request', async () => {
@@ -465,7 +624,7 @@ describe('scanner and player producer', () => {
 
     await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 0)) })
     expect(camera.getUserMedia).not.toHaveBeenCalled()
-    await userEvent.click(screen.getByRole('button', { name: 'Start Camera' }))
+    await userEvent.click(cameraControl('Start Camera'))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Scanning for a QR code'))
     expect(camera.getUserMedia).toHaveBeenCalledOnce()
   })
@@ -483,17 +642,17 @@ describe('scanner and player producer', () => {
     const workers = [new FakeWorker(), new FakeWorker()]
     renderWithCamera(<App workerFactory={() => workers.shift() as unknown as Worker} />)
 
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Stop Camera' })).toBeInTheDocument())
-    await userEvent.click(screen.getByRole('button', { name: 'Stop Camera' }))
+    await waitFor(() => expect(cameraControl('Stop Camera')).toBeInTheDocument())
+    await userEvent.click(cameraControl('Stop Camera'))
 
     expect(first.track.stop).toHaveBeenCalledOnce()
     expect(screen.getByRole('status')).toHaveTextContent('Camera off')
-    expect(screen.getByRole('button', { name: 'Start Camera' })).toBeInTheDocument()
+    expect(cameraControl('Start Camera')).toBeInTheDocument()
     await act(async () => Promise.resolve())
     expect(getUserMedia).toHaveBeenCalledOnce()
 
-    await userEvent.click(screen.getByRole('button', { name: 'Start Camera' }))
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Stop Camera' })).toBeInTheDocument())
+    await userEvent.click(cameraControl('Start Camera'))
+    await waitFor(() => expect(cameraControl('Stop Camera')).toBeInTheDocument())
     expect(getUserMedia).toHaveBeenCalledTimes(2)
     expect(second.track.stop).not.toHaveBeenCalled()
   })
@@ -504,14 +663,14 @@ describe('scanner and player producer', () => {
       value: { getUserMedia: vi.fn(() => new Promise<MediaStream>(() => undefined)) },
     })
     renderWithCamera(<App />)
-    expect(await screen.findByRole('button', { name: 'Starting…' })).toBeDisabled()
-    expect(screen.getByRole('status')).toHaveTextContent('Waiting for camera permission')
+    expect(cameraControl('Starting…')).toBeDisabled()
+    expect(cameraControl('Starting…')).toHaveAccessibleDescription(/Waiting for camera permission/)
   })
 
   it('disables camera access in an insecure context', async () => {
     Object.defineProperty(window, 'isSecureContext', { configurable: true, value: false })
     render(<App />)
-    expect(await screen.findByRole('button', { name: 'Camera unavailable' })).toBeDisabled()
+    expect(cameraControl('Camera unavailable')).toBeDisabled()
     expect(document.querySelector('.camera-action-notice')).toHaveTextContent('A secure connection is required')
   })
 
@@ -520,7 +679,7 @@ describe('scanner and player producer', () => {
     vi.mocked(HTMLMediaElement.prototype.play).mockRejectedValueOnce(new Error('play failed'))
     renderWithCamera(<App />)
     await waitFor(() => expect(document.querySelector('.camera-action-notice')).toHaveTextContent('The QR scanner stopped'))
-    expect(screen.getByRole('button', { name: 'Start Camera' })).toBeEnabled()
+    expect(cameraControl('Start Camera')).toBeEnabled()
     expect(screen.getByRole('status')).toHaveTextContent('The QR scanner stopped')
   })
 
@@ -533,7 +692,7 @@ describe('scanner and player producer', () => {
     }))
     setupCamera()
     renderWithCamera(<App />)
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Stop Camera' })).toBeInTheDocument())
+    await waitFor(() => expect(cameraControl('Stop Camera')).toBeInTheDocument())
     expect(screen.queryByLabelText('Camera debug tools')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Scanner diagnostics')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Record 10s tracking diagnostic' })).not.toBeInTheDocument()
@@ -577,7 +736,7 @@ describe('scanner and player producer', () => {
     expect(cancelAnimationFrame).toHaveBeenCalled()
     expect(screen.getByRole('status')).toHaveTextContent('Camera off')
     expect(screen.getByText(/Camera paused after 5 minutes without a QR code/)).toHaveAttribute('role', 'alert')
-    expect(screen.getByRole('button', { name: 'Start Camera' })).toBeInTheDocument()
+    expect(cameraControl('Start Camera')).toBeInTheDocument()
   })
 
   it('ignores a decode result that arrives after inactivity shutdown', async () => {
@@ -685,7 +844,8 @@ describe('scanner and player producer', () => {
     />)
     await act(async () => vi.advanceTimersByTimeAsync(0))
     await act(async () => vi.advanceTimersByTimeAsync(CAMERA_INACTIVITY_MS))
-    act(() => screen.getByRole('button', { name: 'Start Camera' }).click())
+    const startControl = cameraControl('Start Camera')
+    act(() => startControl.click())
     await act(async () => undefined)
     expect(getUserMedia).toHaveBeenCalledTimes(2)
 
@@ -707,12 +867,12 @@ describe('scanner and player producer', () => {
     expect(screen.getByTestId('camera-interaction-layer')).toHaveClass('is-hidden')
     expect(screen.queryByText('Scanning for a QR code', { selector: ':not(.visually-hidden)' })).not.toBeInTheDocument()
     expect(document.querySelector('.scanner-panel')).not.toBeInTheDocument()
-    await userEvent.click(screen.getByRole('button', { name: 'Start Camera' }))
+    await userEvent.click(cameraControl('Start Camera'))
     expect(await screen.findByRole('status')).toHaveTextContent('Scanning for a QR code')
 
     act(() => retry.track.end())
     expect(screen.getByRole('status')).toHaveTextContent('No camera is available')
-    expect(screen.getByRole('button', { name: 'Camera unavailable' })).toBeDisabled()
+    expect(cameraControl('Camera unavailable')).toBeDisabled()
     expect(getUserMedia).toHaveBeenCalledTimes(2)
   })
 
@@ -722,7 +882,7 @@ describe('scanner and player producer', () => {
     renderWithCamera(<App workerFactory={() => new FakeWorker() as unknown as Worker} />)
     expect(await screen.findByRole('status')).toHaveTextContent('No camera is available')
 
-    expect(screen.getByRole('button', { name: 'Camera unavailable' })).toBeDisabled()
+    expect(cameraControl('Camera unavailable')).toBeDisabled()
     expect(document.querySelector('.camera-action-notice')).toHaveTextContent('Connect or enable a camera')
   })
 
@@ -1505,7 +1665,8 @@ describe('scanner and player producer', () => {
     expect(screen.queryByText('raw & safe')).not.toBeInTheDocument()
     expect(screen.queryByText(`Detected QR code: ${rawPayload}`)).not.toBeInTheDocument()
 
-    await userEvent.click(screen.getByRole('button', { name: 'Stop Camera' }))
+    await userEvent.click(within(screen.getByRole('region', { name: 'Full-screen camera interaction' }))
+      .getByRole('button', { name: 'Stop Camera' }))
     act(() => workers[0].respond({
       type: 'result', id: request.id, generation: request.generation,
       detection: { data: 'stale', location },
@@ -1892,7 +2053,7 @@ describe('scanner and player producer', () => {
     expect(document.querySelector('.check-in-token')).not.toBeInTheDocument()
     expect(within(list).getByRole('article', { name: /Table 1:/ })).toHaveClass('check-in-arrival')
 
-    await userEvent.click(screen.getByRole('button', { name: 'Stop Camera' }))
+    await userEvent.click(cameraControl('Stop Camera'))
     expect(cancel).not.toHaveBeenCalled()
     expect(document.querySelector('.check-in-token')).not.toBeInTheDocument()
     restoreDescriptor(HTMLElement.prototype, 'animate', animateDescriptor)
@@ -2480,11 +2641,82 @@ describe('ongoing games', () => {
     expect(ongoingColumn).toContainElement(liveGames)
     expect(within(liveGames!).getByRole('heading', { level: 2 })).toHaveTextContent('Ongoing Games')
     expect(screen.getAllByRole('tab').map((tab) => tab.textContent))
-      .toEqual(['Leaderboard', 'Recent Games'])
+      .toEqual(['Leaderboard', 'Recent Games', 'Club Sessions'])
     expect(main).toContainElement(ongoingColumn)
     expect(document.querySelector('.brand-header')!.compareDocumentPosition(leaderboard!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(within(liveGames!).getByRole('region', { name: 'Ongoing games' })).toBe(ongoingList)
     expect(ongoingList).toHaveClass('games-list')
+  })
+
+  it('wires the entry-point owner session solely into the existing Settings menu and removes stale review access', async () => {
+    let session: {
+      authenticated: boolean
+      expiresAt: number
+      accessRequestsUrl?: string
+      role: 'user' | 'admin'
+      canWrite: boolean
+      displayName?: string
+    } = {
+      authenticated: true, expiresAt: Date.now() + 120_000,
+      accessRequestsUrl: '/auth/access-requests',
+      role: 'admin', canWrite: true,
+      displayName: 'Synthetic owner',
+    }
+    let sessionStatus = 200
+    const request = vi.fn(async (input: RequestInfo | URL) => new Response(
+      JSON.stringify(input === '/auth/session'
+        ? sessionStatus === 403 ? { code: 'access_revoked' } : session
+        : { games: [], recentGames: [], sessions: [], leaderboard: [] }),
+      { status: input === '/auth/session' ? sessionStatus : 200 },
+    ))
+    vi.stubGlobal('fetch', request)
+    const rootElement = document.createElement('div')
+    rootElement.id = 'root'
+    document.body.append(rootElement)
+    const createRoot = vi.fn(ReactDOMClient.createRoot)
+    vi.doMock('react-dom/client', () => ({ createRoot }))
+    try {
+      await act(async () => { await import('./main') })
+      await screen.findByRole('button', { name: 'Synthetic owner' })
+      const controls = screen.getByRole('group', { name: 'Microsoft session' })
+      expect(screen.queryByRole('button', { name: 'Sign out' })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Synthetic owner' }))
+      expect(within(screen.getByRole('menu', { name: 'Synthetic owner' })).getByRole('button', { name: 'Sign out' }))
+        .toBeInTheDocument()
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(within(controls).queryByText('Review access requests')).not.toBeInTheDocument()
+      expect(screen.queryByText('Review access requests')).not.toBeInTheDocument()
+      expect(screen.getAllByRole('button', { name: 'Settings' })).toHaveLength(1)
+      fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
+      const review = within(screen.getByRole('menu'))
+        .getByRole('menuitem', { name: 'Review access requests' })
+      expect(review).toHaveAttribute('href', '/auth/access-requests')
+      expect(screen.getAllByText('Review access requests')).toHaveLength(1)
+      const initialSessionChecks = request.mock.calls.filter(([url]) => url === '/auth/session').length
+
+      session = { authenticated: true, expiresAt: Date.now() + 120_000, role: 'user', canWrite: false }
+      fireEvent.focus(window)
+      await waitFor(() => expect(screen.queryByText('Review access requests')).not.toBeInTheDocument())
+      expect(screen.queryByRole('button', { name: 'Synthetic owner' })).not.toBeInTheDocument()
+      expect(screen.getByRole('menu')).toBeInTheDocument()
+      session.accessRequestsUrl = '/auth/access-requests'
+      session.role = 'admin'
+      session.canWrite = true
+      fireEvent.focus(window)
+      await screen.findByRole('menuitem', { name: 'Review access requests' })
+      sessionStatus = 403
+      fireEvent.focus(window)
+      expect(await screen.findByRole('alert', { name: 'Microsoft access status' }))
+        .toHaveTextContent('Your access has been revoked.')
+      await waitFor(() => expect(screen.queryByText('Review access requests')).not.toBeInTheDocument())
+      expect(request.mock.calls.filter(([url]) => url === '/auth/session'))
+        .toHaveLength(initialSessionChecks + 3)
+    } finally {
+      const root = createRoot.mock.results[0]?.value
+      if (root) act(() => root.unmount())
+      rootElement.remove()
+      vi.doUnmock('react-dom/client')
+    }
   })
 
   describe('standings check-in table details', () => {
@@ -2583,7 +2815,8 @@ describe('ongoing games', () => {
       if (view === 'leaderboard') {
         await screen.findByRole('table', { name: 'Elo rankings' })
         expect(screen.queryByRole('button', { name: 'Check in Manual Player' })).not.toBeInTheDocument()
-        await user.click(await screen.findByRole('tab', { name: session.name }))
+        await user.click(screen.getByRole('button', { name: 'Club Sessions' }))
+        await user.click(await screen.findByRole('menuitem', { name: new RegExp(session.name) }))
       }
       await user.click(await screen.findByRole('button', { name: 'Check in Manual Player' }))
       const dialog = await screen.findByRole('dialog', { name: 'Table 7 game details' })

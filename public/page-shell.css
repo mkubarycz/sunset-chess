@@ -1,0 +1,120 @@
+:root {
+  --ink-950: #090b0f;
+  --ink-900: #10141a;
+  --ink-850: #171c23;
+  --ink-800: #1e252e;
+  --line: #3b4652;
+  --ivory: #fff6e5;
+  --muted: #bec8cf;
+  --amber: #ffb347;
+  --amber-bright: #ffd27a;
+  --orange: #e86f36;
+  --cyan: #64e6df;
+  --success: #72dda0;
+  --error: #ff8f8f;
+  --draw: #d9c889;
+  --radius-sm: 3px;
+  --radius-md: 6px;
+  color: var(--ivory);
+  background: var(--ink-950);
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.brand-header {
+  position: relative;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  min-width: 0;
+  min-height: 94px;
+  padding: 8px 14px 8px 8px;
+  gap: 20px;
+}
+.brand-home { display: flex; min-width: 0; align-items: center; gap: 16px; color: var(--ivory); text-decoration: none; }
+.brand-copy { display: grid; gap: 4px; }
+.brand-name { font: 700 1.42rem/1.1 Georgia, serif; letter-spacing: .01em; }
+.eyebrow { margin: 0 0 6px; color: var(--amber-bright); font-size: .68rem; font-weight: 850; letter-spacing: .15em; text-transform: uppercase; }
+.brand-copy .eyebrow { margin: 0; }
+.header-actions { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.nav-menu { position: relative; min-width: 0; }
+.nav-trigger {
+  display: block;
+  max-width: 22rem;
+  min-height: 44px;
+  overflow: hidden;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  border-radius: 0;
+  padding: 10px 12px;
+  color: var(--muted);
+  background: transparent;
+  font: inherit;
+  font-weight: 750;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  list-style: none;
+}
+.nav-trigger::-webkit-details-marker { display: none; }
+.nav-trigger::after { content: ' \25BE'; color: var(--amber-bright); }
+.nav-trigger:hover:not(:disabled), .nav-trigger[aria-expanded="true"], .nav-menu[open] > .nav-trigger {
+  border-bottom-color: var(--amber-bright);
+  color: var(--ivory);
+  background: rgba(255,179,71,.06);
+}
+.nav-menu-panel {
+  position: absolute;
+  z-index: 50;
+  top: calc(100% + 6px);
+  right: 0;
+  width: min(310px, calc(100vw - 32px));
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  color: var(--ivory);
+  background: var(--ink-850);
+  box-shadow: 0 16px 40px rgba(0,0,0,.6);
+  font-size: .85rem;
+  line-height: 1.5;
+}
+.nav-menu-panel label { display: flex; align-items: center; gap: 9px; margin: 12px 0; }
+.nav-menu-panel a { display: block; padding: 10px 0; color: var(--amber-bright); }
+.nav-menu-panel button { width: 100%; min-height: 40px; }
+.nav-menu-panel button.secondary { border: 1px solid var(--line); border-radius: var(--radius-sm); color: var(--ivory); background: var(--ink-800); }
+.nav-menu-panel p { margin: 0 0 12px; overflow-wrap: anywhere; }
+.nav-menu-panel form { margin: 0; }
+.account-name, .identity-notice { color: var(--muted); }
+.account-name strong { color: var(--ivory); }
+.menu-version { color: var(--muted); font-size: .75rem; }
+.auth-session { min-width: 0; max-width: 22rem; }
+.auth-session-message, .auth-session-notice { color: var(--error); font-size: .75rem; line-height: 1.4; overflow-wrap: anywhere; }
+.auth-session-message { margin: 6px 0 0; }
+.auth-session-notice a { color: var(--amber-bright); }
+.page-shell .table-wrap summary { list-style: none; }
+.page-shell .table-wrap summary::-webkit-details-marker { display: none; }
+.page-shell .table-wrap td > form { display: inline-block; margin: .25rem .5rem .25rem 0; }
+:focus-visible { outline: 3px solid var(--amber-bright); outline-offset: 3px; }
+
+.sunset-chess-logo { display: block; width: min(100%, 520px); height: auto; }
+.sunset-chess-logo-compact { width: 148px; max-height: 78px; flex: 0 0 auto; }
+.logo-sky { fill: #b77b2f; }
+.logo-sun-halo { fill: rgba(232,111,54,.3); }
+.logo-sun { fill: var(--amber); }
+.logo-horizon-far { fill: #a64d3c; }
+.logo-horizon-near { fill: #47262d; }
+.logo-piece, .logo-foreground { fill: var(--ink-950); }
+.logo-pawn { fill: #050608; stroke: rgba(255,246,229,.68); stroke-width: 1.25; paint-order: stroke fill; vector-effect: non-scaling-stroke; }
+.logo-queen-dot-cutout { fill: var(--amber); }
+.logo-frame { fill: none; stroke: rgba(255,246,229,.2); stroke-width: 2; }
+
+@media (max-width: 720px) {
+  .brand-header { flex-wrap: wrap; padding: 6px; gap: 8px; }
+  .brand-home { gap: 12px; }
+  .sunset-chess-logo-compact { width: 112px; }
+  .brand-name { font-size: 1.15rem; }
+  .header-actions { width: 100%; justify-content: flex-end; }
+  .nav-trigger { max-width: min(22rem, calc(100vw - 140px)); }
+  .auth-session { max-width: 100%; }
+}

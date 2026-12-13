@@ -1,4 +1,4 @@
-# Sunset Chess 1.0.0
+# Sunset Chess 1.1.0
 
 A QR camera scanner with PostgreSQL persistence, Microsoft Entra sign-in, and an
 HTTP/MCP control plane. Camera frames remain in the browser.
@@ -48,6 +48,129 @@ There is no synchronization back to either legacy local instance.
   password authentication disabled, and only explicit egress IP firewall rules.
   Azure retains managed backups for seven days. The browser has no database
   credentials.
+
+#### Optional browser access requests
+
+The existing tenant-only sign-in and explicit allowlist remain the default.
+To enable the request-access flow, configure **both**
+`ENTRA_ACCESS_REQUESTS_ENABLED=true` and `ENTRA_OWNER_USER_ID` (one approved
+user object ID in `ENTRA_TENANT_ID`, also present in `ENTRA_ALLOWED_USER_IDS`).
+The owner is explicit and always retains the Admin role. Legacy allowlisted
+browser accounts retain their existing full privileges as Admin.
+Missing/invalid owner configuration or a partially configured opt-in fails
+startup; omit both settings (or set only the feature flag to `false`) to retain
+the original authentication mode.
+
+For the separately authorized **Sunset Chess Development** registration, set
+`signInAudience=AzureADandPersonalMicrosoftAccount` and
+`api.requestedAccessTokenVersion=2`. Preserve its client ID, registered localhost
+Web callback, API identifier, `access_as_user` scope, and existing delegated
+grants. Do not change the production registration or enable implicit/app-only
+flows. These registration changes are separate from application configuration.
+
+With the feature enabled:
+
+- The public landing page has one **Sign in with Microsoft** action for everyone.
+  Users choose their school, work, or personal Microsoft account. Their
+  organization's consent/Conditional Access policies still apply: school/work
+  administrators may need to consent before Sunset can authenticate them.
+  Sunset owner approval cannot override those policies.
+- Approved identities and configured owners enter the app directly after sign-in.
+  A successful standard Microsoft sign-in automatically saves an access request
+  for a new unapproved account, per verified `(tenant ID, user object ID)`, before
+  displaying confirmation of submission for administrator review and **Check back
+  soon**. Signed-in status pages have no **Request access** button. Returning
+  pending accounts do not submit duplicate requests; approval, denial, and
+  revocation are preserved. Signed Microsoft name/username and optional email
+  claims refresh display labels on sign-in only; missing email says **Not provided**.
+  Names and emails never link identities, authorize access or select a role.
+- Admins' **Settings** menu links to **Review access requests**, a
+  Username / Email / Status / Role / Actions table. Pending/revoked accounts
+  offer Approve and Deny; denied accounts offer only Approve. New approvals
+  default to **User**. An approved account's icon-only gear opens role changes
+  (User/Admin) and revocation. Role changes cannot approve pending accounts.
+  Configured primary/browser owners remain Admin and cannot be changed here.
+  These actions use same-origin POSTs; no email service is needed. Admins check
+  this screen for new requests. Pending,
+  denied, and revoked accounts cannot load club data or the dashboard.
+- Users can view the dashboard, standings, profiles and games, but cannot create,
+  edit, delete, check in, seat, score, review access or change roles. Those controls
+  are removed from the User UI, and all server API/resource mutations are rejected.
+  MCP's POST transport permits explicitly classified read methods/tools only for
+  browser Users, not arbitrary tools or batches. Admins retain full operations,
+  including access review and role management.
+- Returning users use the same sign-in, or **Check access status** while their
+  pending sign-in remains valid. Browser approval is
+  and roles are rechecked against current storage on protected requests, so
+  demotion/revocation affects existing sessions. The existing session poller
+  refreshes UI capabilities every 30 seconds and on focus; `/auth/session`
+  reports role, write permission and review capability. Permission-check failures
+  disable editing until a successful check.
+  React dashboard/club views and server-rendered sign-in, welcome, status and
+  review pages share the Sunset Chess home-link header, logo, palette and
+  navigation styles. **Settings** contains the existing camera Start/Stop
+  action for Admins and the Admin-only access review link. Non-camera pages
+  link to dashboard settings; they never start a camera. The account dropdown
+  shows the signed-in user's verified own profile label and an explicit
+  **Sign out** action (same-origin POST). Anonymous pages have no account menu;
+  pending accounts can sign out but cannot see Settings or club/admin links.
+  `/auth/session` exposes a display-only name from signed Microsoft claims or
+  the current persisted own profile, never as identity or authorization proof.
+  Older cookies with no usable name show **Microsoft account** and explain that
+  fresh sign-in is needed. Expiration/revocation removes the React account name
+  and capabilities through the same existing poller. Dashboard view tabs keep
+  their URL history, ARIA panels and keyboard navigation, with a selected
+  underline and tab-shaped surface instead of pill buttons.
+  Authentication failures/expired transactions are not reported as pending
+  requests, and storage failures surface as errors rather than confirmations.
+  Status checks/reloads never submit requests. Older authenticated cookies with
+  no saved request direct users to sign in normally again to submit one; the
+  same-origin POST endpoint remains available for compatibility. The existing
+  ten-minute sign-in transaction timeout is unchanged.
+- An existing guest owner's normal Microsoft sign-in can return a different
+  immutable identity from their in-tenant guest object. Where necessary,
+  configure **both** `ENTRA_OWNER_BROWSER_TENANT_ID` and
+  `ENTRA_OWNER_BROWSER_USER_ID`, but only after privately proving that exact
+  verified sign-in identity belongs to the already-authorized owner. Never
+  infer ownership from a name, email, or the existence of a pending request.
+  Partial/invalid pairs fail startup. This explicit browser-only identity
+  enters directly through the standard sign-in; it does not change or erase
+  existing request records and does not grant bearer/API agent access.
+  The original owner remains valid. `/auth/legacy-login` retains private
+  tenant-specific recovery compatibility, but is not a normal UI choice or
+  proof that the owner's standard sign-in works. Configured owner identities
+  cannot be removed through the review screen.
+- Browser approval does **not** grant delegated agent access. Bearer API/MCP
+  calls retain the original tenant, explicit `ENTRA_ALLOWED_USER_IDS`, v2 token,
+  and `access_as_user` scope requirements. App-only tokens remain forbidden.
+  Existing explicitly allowlisted delegated principals retain their full API/MCP
+  permissions independently of browser roles; browser demotion/revocation does
+  not remove that separately configured delegated authorization.
+
+For the one-time owner-continuity verification, keep the known owner's fresh
+recovery session and the fresh standard/common sign-in in **separate browser
+cookie contexts**. In each authenticated context, the existing
+`/auth/access-status?format=json` surface privately reports only that session's
+verified identity, access decision, owner flag, sign-in authority, authentication
+time, and expiry. It returns no token, email, password, or configured owner ID.
+Require `authenticated=true`, a fresh `authenticatedAt`, an unexpired session,
+and `signInAuthority=common` for the intended standard account. Missing provenance
+from an older cookie is `null`, not fresh proof. Only after the already-authorized
+owner's control and intended common account are confirmed may the Commander
+privately configure the exact browser-owner pair. Never select a pending record
+as ownership proof. After configuration/restart, verify a fresh **standard**
+sign-in enters the dashboard and owner review directly; recovery-path success
+alone does not satisfy this check. Do not paste identity values or credentials
+into chat/logs.
+
+Application startup applies additive PostgreSQL migration 2 for the private
+request store and migration 3 for roles/display metadata, preserving migrations
+1/2 and all records. Migration 3 backfills preexisting approved accounts as
+**Admin** to avoid silently removing their previous full privileges; pending
+accounts and new approvals default to **User**. Older rows have no fabricated
+username/email; their stored display name remains visible. Take and verify the
+target-specific backup before the authorized restart/migration. Request
+records are not exposed through the club resource contract or MCP tools.
 
 ### Custom domain and portable image
 
@@ -170,13 +293,68 @@ rows, checks the rating projection, preserves source migration provenance,
 advances identities, and rolls back on failure. Import is never automatic at
 startup; rerunning against a populated destination is refused.
 
-Before future cloud application changes, take a native PostgreSQL
-`pg_dump --format=custom` backup using an approved encrypted connection and a
-short-lived Entra database token, retain it outside the worktree/live storage,
-and verify it by restoring into an isolated disposable database. Do not use
-the legacy SQLite backup helper for PostgreSQL. Azure point-in-time recovery
-must create a separately approved server; never restore over a running database.
-Test write behavior only against synthetic/disposable data.
+Managed vaulted PostgreSQL **v1 logical backups** have a separate, guarded
+infrastructure setup, not an application deployment:
+
+```sh
+npm run setup:managed-backup
+# Offline dry-run only. Commander reviews the plan, confirms the exact source,
+# then explicitly authorizes the scoped vault grants and paid provisioning.
+```
+
+[azure.json](azure.json) versions the Central US Backup vault, weekly policy
+(35-day retention), LRS restore-staging account/container (7-day export cleanup),
+and explicit storage security settings. [The setup command](scripts/setup-managed-backup.ts)
+creates only these resources and the protection instance, with LTR backup on the
+source server, Reader on its resource group, and Storage Blob Data Contributor
+on the restore account assigned **only to the vault's new system identity**.
+It refuses foreign ownership/configuration drift. It never changes website
+identity, credentials, networking, firewall, image release permissions, or the
+reviewed main-tag release flow. Ordinary image releases retain these resources.
+
+Restore staging uses an **authenticated public HTTPS endpoint**, not a private
+endpoint: FLEX Restore as Files requires public network access, cross-tenant
+copy enabled, and copy scope "From any storage account." Anonymous blobs and
+shared-key authorization remain disabled; downloads use the operator's separately
+approved Entra identity. Real integration on 2026-12-12 verified key-disabled
+Restore as Files, the expected `sunset_chess` PG16 custom archive/schema `sunset`,
+and a full disposable native restore with validated constraints. Actual v1
+output is **root `<UUID>_database_sunset_chess.sql`**, ignoring the requested
+client prefix; staging retention therefore covers the entire dedicated
+`managed-exports/` container. Setup can narrowly upgrade the exact old prefix
+rule after ownership/security validation, refusing unknown drift.
+Every refresh still verifies its own source/native archive and full restore.
+Never enable keys, execute companion scripts, or infer format from `.sql`.
+
+After an explicitly selected latest recovery point has been successfully exported
+by the managed service, `npm run refresh:local` automatically discovers the
+latest point, newest completed matching export job, and exactly one job-window
+database blob; no opaque job/blob GUID arguments are needed. It downloads, validates, restores
+into NEW loopback PostgreSQL storage, verifies/migrates locally, preserves local
+auth/approved roles, rechecks source approvals and env content for concurrent
+human changes, and only then switches the local connection. Default config is
+the canonical mode-600, Git-ignored/untracked worktree `.env`; archives/reports
+always remain outside all worktrees and shared Documents. The max snapshot age
+must be explicit. Missing/ambiguous/in-progress exports stop without fallback;
+the command does not request BackupNow or trigger a cloud restore. See the
+[managed setup, automatic discovery, exact local command, and manual alternative](docs/database-refresh.md).
+The managed path is not a custom backup job and needs no client PostgreSQL
+firewall opening, NAT, or VNet.
+
+The v1 service supports weekly scheduled backups only, not a daily freshness
+promise; repeated BackupNow/restore requests can be rejected. Protected-instance
+fees (250-GB units) and vault/staging storage charges apply; no Flexible
+Server-specific price is asserted here. v2 preview Restore as Server is not this
+portable local-data workflow.
+
+Before cloud application changes, retain a target-specific native PostgreSQL
+backup outside all worktrees/live storage and verify a full isolated restore.
+A managed export is not a verified backup merely because a provider job completed;
+every retained backup requires a verified native restore. The separately
+authorized manual `pg_dump` procedure is never an automatic fallback.
+Do not use the legacy SQLite backup helper for PostgreSQL. Azure point-in-time
+recovery must create a separately approved server; never restore over a running
+database. Test write behavior only against synthetic/disposable data.
 
 ## Features
 
@@ -194,6 +372,9 @@ Test write behavior only against synthetic/disposable data.
 - A versioned local settings menu beside the camera control. Diagnostics are off
   by default; corrupt preferences reset visibly. The menu supports Escape,
   outside-click dismissal, and narrow viewports.
+  The diagnostics checkbox, camera debug strip, and tracking legend are Admin-only,
+  even when a User inherits an enabled local preference. User dashboards show no
+  generic read-only reminder; actual access and session-error notices remain.
 - Fixed responsive ActionZone geometry adapts to the full-viewport camera
   coordinate space without user setup, preserving mirrored camera mapping on
   desktop and mobile.
@@ -273,9 +454,10 @@ Test write behavior only against synthetic/disposable data.
   Open cards refresh in place without discarding focus or unsaved name edits.
 - Twenty most recently completed games with compact W/L/D plus signed Elo
   changes and each player's Elo at the beginning of that game
-- One Club Sessions dropdown for creating a session, opening one of the five
-  most recent sessions, or choosing Find Past Sessions to open an all-sessions
-  dashboard tab with dates, status, player/game counts, and a clear empty state.
+- The third dashboard tab opens the selected club session, or the session
+  archive when none is selected. Its adjacent dropdown caret provides session
+  creation, the five most recent sessions, and Find Past Sessions. The archive
+  shows dates, status, player/game counts, and a clear empty state.
   Close the active session before creating another. Closed sessions open read-only details, session standings,
   and their complete recorded game history (not just the twenty latest games).
   Session URLs also support reload and browser Back/Forward. Overall records
@@ -283,6 +465,8 @@ Test write behavior only against synthetic/disposable data.
 - Leaderboard and session record columns use `5W 1D 2L` order without game
   counts: high-contrast green wins, neutral draws, and red losses. Letter labels
   and expanded accessible names keep the meaning independent of color.
+- Active-session settings open from the gear beside the session header's
+  delete control.
 - Empty session pages (active or closed) offer a top-right trash icon with
   confirmation. Deletion is soft: the database row and cohort snapshots are
   retained, but the session is hidden from menus, archives, and resource reads.

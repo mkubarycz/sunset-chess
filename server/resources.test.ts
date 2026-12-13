@@ -252,7 +252,7 @@ describe('Sunset Chess application contract', () => {
   it('initializes first-class PostgreSQL resource tables at the latest schema', async () => {
     const { db } = (await fixture());
     expect((await db.query('SELECT MAX(version) AS version FROM postgres_migrations', [])).rows[0])
-      .toEqual({ version: 1 });
+      .toEqual({ version: 3 });
     const tables = ((await db.query(`
       SELECT tablename AS name FROM pg_tables
       WHERE schemaname = current_schema() AND tablename LIKE '%Resource'

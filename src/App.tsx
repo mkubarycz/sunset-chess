@@ -154,14 +154,14 @@ import {
 import { encodeQrDataUrl } from './qrArtwork'
 import { Leaderboard } from './Leaderboard'
 import type { LeaderboardEntry } from './PlayerCardDialog'
-import { SunsetChessLogo } from './SunsetChessLogo'
+import { PageHeader } from '../server/PageHeader'
 import { DashboardTabs } from './DashboardTabs'
 import { useDashboardNavigation } from './useDashboardNavigation'
 import { ModalDialog } from './ModalDialog'
 import { SettingsMenu } from './SettingsMenu'
 import { SessionCard, type ClubSession } from './SessionCard'
 import { PastSessionView } from './PastSessionView'
-import { ClubSessionsMenu, ClubSessionsView } from './ClubSessions'
+import { ClubSessionsMenu, ClubSessionsView, SessionArchiveIcon } from './ClubSessions'
 import { SessionHeader } from './SessionHeader'
 import { SessionPlayerDialog, type SelectablePlayer } from './SessionPlayerDialog'
 import {
@@ -303,6 +303,8 @@ function classifyCameraError(error: unknown): CameraState {
 
 interface AppProps {
   headerActions?: ReactNode
+  canReviewAccess?: boolean
+  canWrite?: boolean
   workerFactory?: () => Worker
   jsQrWorkerFactory?: () => Worker
   openCvWorkerFactory?: () => Worker
@@ -542,6 +544,8 @@ async function defaultMoveWaitingPlayer(
 
 export default function App({
   headerActions,
+  canReviewAccess = false,
+  canWrite = true,
   workerFactory = createQrWorker,
   jsQrWorkerFactory = createJsQrWorker,
   openCvWorkerFactory = createOpenCvWorker,
@@ -599,6 +603,10 @@ export default function App({
     initialPreferences.preferences.selectedTab,
     sessionIds,
   )
+  const [sessionTabView, setSessionTabView] = useState('club-sessions')
+  if ((selectedView === 'club-sessions' || selectedView.startsWith('session-')) && sessionTabView !== selectedView) {
+    setSessionTabView(selectedView)
+  }
   const [sessionsError, setSessionsError] = useState('')
   const [creatingSession, setCreatingSession] = useState(false)
   const [sessionConfigOpen, setSessionConfigOpen] = useState(false)
@@ -1019,6 +1027,7 @@ export default function App({
     const closed = await closeClubSession(id, resolution)
     setSessionConfigOpen(false)
     setSessionPlayerDialogOpen(false)
+    setSessionTabView('club-sessions')
     setSessions((current) => current.map((session) => session.id === id ? closed : session))
     navigate('leaderboard', 'replace')
     setLeaderboardRefresh((value) => value + 1)
@@ -1152,7 +1161,7 @@ export default function App({
     dedupeKey: string,
     generation: number,
   ) => {
-    if (resultRequestRef.current || submittedResultRef.current === dedupeKey) return
+    if (!canWrite || resultRequestRef.current || submittedResultRef.current === dedupeKey) return
     clearResultAcknowledgement()
     submittedResultRef.current = dedupeKey
     const controller = new AbortController()
@@ -1220,7 +1229,7 @@ export default function App({
     }).finally(() => {
       if (resultRequestRef.current === controller) resultRequestRef.current = null
     })
-  }, [clearResultAcknowledgement, clearResultMode, fetchGames, finalizeGame, refreshGames, resultAcknowledgementMs])
+  }, [canWrite, clearResultAcknowledgement, clearResultMode, fetchGames, finalizeGame, refreshGames, resultAcknowledgementMs])
 
   const requestPlayerResolution = useCallback((scanningIdentifier: string, generation: number) => {
     const previousFailure = playerLookupErrorRef.current.get(scanningIdentifier)
@@ -1282,7 +1291,7 @@ export default function App({
   ) => {
     const playerId = detectedPlayer.playerId
     if (
-      gameContextRef.current?.resultReady
+      !canWrite || gameContextRef.current?.resultReady
       || submittedCheckInRef.current.has(playerId)
       || checkInRequestRef.current.has(playerId)
     ) return
@@ -1334,7 +1343,7 @@ export default function App({
         checkInRequestRef.current.delete(playerId)
       }
     })
-  }, [checkInPlayer, clearResultAcknowledgement, navigate, refreshGames, refreshSessions])
+  }, [canWrite, checkInPlayer, clearResultAcknowledgement, navigate, refreshGames, refreshSessions])
 
   useEffect(() => {
     void refreshGames()
@@ -3026,6 +3035,7 @@ export default function App({
   ])
 
   const startCamera = useCallback(async () => {
+    if (!canWrite) return
     setCameraNotice('')
     stopCamera(true)
     const generation = cameraGenerationRef.current
@@ -3112,6 +3122,7 @@ export default function App({
       setCameraState(classifyCameraError(error))
     }
   }, [
+    canWrite,
     activateWorkerDecoder,
     armInactivityTimer,
     drawOverlay,
@@ -3121,6 +3132,21 @@ export default function App({
     scheduleScan,
     stopCamera,
   ])
+
+  useEffect(() => {
+    if (!canWrite) {
+      stopCamera(true)
+      setCameraState('initial')
+      setSessionConfigOpen(false)
+      setSessionPlayerDialogOpen(false)
+      setAddPlayerOpen(false)
+      setPlayerScanTarget(null)
+      playerCreationRef.current?.abort()
+      createGameRequestRef.current?.abort()
+      createGameRequestRef.current = null
+      setCreatingGame(false)
+    }
+  }, [canWrite, stopCamera])
 
   useEffect(() => {
     if (typeof ResizeObserver === 'undefined') return
@@ -3405,7 +3431,7 @@ export default function App({
       : parsedRaw
     : parsedRaw
   const diagnosticRecording = diagnosticUi.phase === 'recording'
-  const interactionVisible = cameraState === 'active'
+  const interactionVisible = canWrite && cameraState === 'active'
     && (Boolean(playerScanTarget)
       || (seatScanTarget
       ? seatScanZones.length > 0 || seatScanFeedback !== null
@@ -3521,8 +3547,9 @@ export default function App({
             {recentGames.map((game) => (
               <GameCard
                 className={` finished-game${game.result === '1/2-1/2' ? ' drawn-game' : ''}`}
-                key={gameIdentityKey(game)}
+                key={`${gameIdentityKey(game)}:${canWrite}`}
                 game={game}
+                management={canWrite}
                 ariaLabel={`Table ${game.tableNumber}: ${game.result}`}
                 onMutate={handleGameMutate}
               />
@@ -3536,20 +3563,20 @@ export default function App({
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id - a.id)
   const selectedPastSession = pastSessions.find((session) => selectedView === `session-${session.id}`)
   const sessionViewId = activeSession ? `session-${activeSession.id}` : null
+  const tabSession = sessions.find((session) => sessionTabView === `session-${session.id}`)
+  const combinedSessionView = tabSession ? `session-${tabSession.id}` : 'club-sessions'
   const dashboardTabs = [
     { id: 'leaderboard', label: 'Leaderboard' },
     { id: 'recent-games', label: 'Recent Games' },
-    ...(selectedView === 'club-sessions' ? [{ id: 'club-sessions', label: 'Club Sessions' }] : []),
-    ...(activeSession && sessionViewId ? [{
-      id: sessionViewId,
-      label: activeSession.name,
-      action: {
-        label: `Configure ${activeSession.name}`,
-        buttonRef: sessionConfigButtonRef,
-        onClick: () => setSessionConfigOpen(true),
-      },
-    }] : []),
-    ...(selectedPastSession ? [{ id: `session-${selectedPastSession.id}`, label: selectedPastSession.name }] : []),
+    {
+      id: 'club-sessions',
+      label: tabSession ? tabSession.name : <><SessionArchiveIcon />Club Sessions</>,
+      adjacentControl: <ClubSessionsMenu sessions={sessions} loaded={sessionsLoaded} error={sessionsError}
+        canWrite={canWrite}
+        creating={creatingSession} onCreate={() => void handleCreateClubSession()}
+        onSelect={(id) => navigate(`session-${id}`)}
+        onFindPast={() => navigate('club-sessions')} />,
+    },
   ]
   const ongoingGamesPanel = (
     panelGames: OngoingGame[],
@@ -3572,7 +3599,7 @@ export default function App({
                   Retry
                 </button>
               )}
-              <button
+              {canWrite && <button
                 type="button"
                 className="add-game-button secondary"
                 aria-label={creatingGame ? 'Adding empty game' : 'Add empty game'}
@@ -3581,7 +3608,7 @@ export default function App({
                 onClick={() => void handleCreateEmptyGame(eventId)}
               >
                 <span aria-hidden="true">+</span>
-              </button>
+              </button>}
             </div>
           </div>
           {createGameError && <p className="games-message error" role="alert">{createGameError}</p>}
@@ -3602,8 +3629,9 @@ export default function App({
               {panelDisplayedGames.map((game) => (
                 <GameCard
                   className={featuredGame && isSameGame(game, featuredGame) ? ' featured-game' : ''}
-                  key={gameIdentityKey(game)}
+                  key={`${gameIdentityKey(game)}:${canWrite}`}
                   game={game}
+                  management={canWrite}
                   onMutate={handleGameMutate}
                   authoritativePlayerScan={qualifiedSeatScan}
                   onSeatScanTargetChange={handleSeatScanTargetChange}
@@ -3622,7 +3650,7 @@ export default function App({
     )
   }
 
-  const playerCreator = addPlayerOpen && (
+  const playerCreator = canWrite && addPlayerOpen && (
     <ModalDialog className=" add-player-dialog"
       ariaLabel="Add player" initialFocusRef={addPlayerInputRef}
       returnFocusRef={addPlayerReturnFocusRef} onClose={() => setAddPlayerOpen(false)}>
@@ -3680,11 +3708,14 @@ export default function App({
         inert={interactionVisible ? true : undefined}
       >
         <section className="main-column" aria-label="Sunset Chess dashboard">
-          <header className="brand-header">
-            <SunsetChessLogo compact />
-            <div><p className="eyebrow">Club play</p><p className="brand-name">Sunset Chess</p></div>
-            <div className="header-actions">
-              <button
+          <PageHeader
+            settings={<SettingsMenu
+                canWrite={canWrite}
+                showDebugTools={preferences.showDebugTools}
+                onDebugChange={(showDebugTools) => updatePreferences({ showDebugTools })}
+                error={settingsError}
+                canReviewAccess={canWrite && canReviewAccess}
+                cameraAction={canWrite && <button
                 type="button"
                 className="camera-lifecycle-button secondary"
                 disabled={cameraState === 'requesting' || cameraUnavailable}
@@ -3694,16 +3725,10 @@ export default function App({
               >
                 <span className={`status-dot ${cameraState}`} aria-hidden="true" />
                 <span>{cameraButtonLabel}</span>
-              </button>
-              <SettingsMenu
-                showDebugTools={preferences.showDebugTools}
-                onDebugChange={(showDebugTools) => updatePreferences({ showDebugTools })}
-                error={settingsError}
-              />
-              {headerActions}
-            </div>
-          </header>
-
+              </button>}
+              />}
+            account={headerActions}
+          />
           <p id="camera-state-description" className="visually-hidden" role="status" aria-live="polite">
             {copy.title}. {copy.detail}
           </p>
@@ -3715,7 +3740,7 @@ export default function App({
           {cameraActionRequired && (
             <p className="camera-action-notice" role="alert">{cameraActionRequired}</p>
           )}
-          {preferences.showDebugTools && (
+          {canWrite && preferences.showDebugTools && (
             <aside className="camera-debug-strip" aria-label="Camera debug tools">
               <p className="scanner-diagnostics" aria-label="Scanner diagnostics">
                 <span ref={diagnosticsRef}>Measuring camera / decode / paint cadence…</span>
@@ -3762,23 +3787,17 @@ export default function App({
           {navigationError && <p role="alert" aria-label="Dashboard navigation error"
             className="games-message error">{navigationError}</p>}
           <DashboardTabs
-            selected={selectedView}
+            selected={selectedView.startsWith('session-') ? 'club-sessions' : selectedView}
             tabs={dashboardTabs}
-            toolbarActions={
-              <ClubSessionsMenu sessions={sessions} loaded={sessionsLoaded} error={sessionsError}
-                creating={creatingSession} onCreate={() => void handleCreateClubSession()}
-                onSelect={(id) => navigate(`session-${id}`)}
-                onFindPast={() => navigate('club-sessions')} />
-            }
             onSelect={(view) => {
-              navigate(view)
+              navigate(view === 'club-sessions' ? combinedSessionView : view)
               if (view === 'leaderboard' || view === 'recent-games') {
                 updatePreferences({ selectedTab: view })
               }
             }}
           >{{
             leaderboard: <div className="workspace-with-games">
-              <Leaderboard refreshKey={leaderboardRefresh} variant="rail"
+              <Leaderboard refreshKey={leaderboardRefresh} variant="rail" canWrite={canWrite}
                 onScanCode={beginPlayerCodeScan}
                 onOpenGame={handleOpenPlayerGame}
                 onMoveWaitingPlayer={handleMoveWaitingPlayer}
@@ -3790,17 +3809,14 @@ export default function App({
               {ongoingGamesPanel(games, 'all')}
             </div>,
             'recent-games': recentGamesPanel,
-            'club-sessions': <ClubSessionsView sessions={sessions} loaded={sessionsLoaded} error={sessionsError}
-              onSelect={(id) => navigate(`session-${id}`)} />,
-            ...(selectedPastSession ? {
-              [`session-${selectedPastSession.id}`]: <PastSessionView key={selectedPastSession.id}
-                session={selectedPastSession} onDelete={() => handleDeleteClubSession(selectedPastSession.id)} />,
-            } : {}),
-            ...(activeSession && sessionViewId ? {
-              [sessionViewId]: <div className="active-session-view">
-                <SessionHeader session={activeSession} onDelete={() => handleDeleteClubSession(activeSession.id)} />
+            'club-sessions': selectedPastSession
+              ? <PastSessionView key={selectedPastSession.id}
+                  session={selectedPastSession} canWrite={canWrite} onDelete={() => handleDeleteClubSession(selectedPastSession.id)} />
+              : activeSession && selectedView === sessionViewId ? <div className="active-session-view">
+                <SessionHeader session={activeSession} canWrite={canWrite} onDelete={() => handleDeleteClubSession(activeSession.id)}
+                  onConfigure={() => setSessionConfigOpen(true)} configureButtonRef={sessionConfigButtonRef} />
                 <div className="workspace-with-games">
-                <Leaderboard refreshKey={leaderboardRefresh} variant="rail"
+                <Leaderboard refreshKey={leaderboardRefresh} variant="rail" canWrite={canWrite}
                   onScanCode={beginPlayerCodeScan}
                   eventId={activeSession.id} title="Session Standings"
                   onCheckIn={(player) => handleManualSessionCheckIn(player, true)}
@@ -3819,10 +3835,10 @@ export default function App({
                   activeSession.id,
                 )}
                 </div>
-              </div>,
-            } : {}),
+              </div> : <ClubSessionsView sessions={sessions} loaded={sessionsLoaded} error={sessionsError}
+                onSelect={(id) => navigate(`session-${id}`)} />,
           }}</DashboardTabs>
-          {activeSession && sessionConfigOpen && (
+          {canWrite && activeSession && sessionConfigOpen && (
             <SessionCard session={activeSession}
               open
               onClose={() => setSessionConfigOpen(false)}
@@ -3833,7 +3849,7 @@ export default function App({
               onCloseSession={(resolution) =>
                 handleCloseClubSession(activeSession.id, resolution)} />
           )}
-          {activeSession && sessionPlayerDialogOpen && (
+          {canWrite && activeSession && sessionPlayerDialogOpen && (
             <SessionPlayerDialog eventId={activeSession.id}
               returnFocusRef={sessionAddPlayerButtonRef}
               onClose={() => setSessionPlayerDialogOpen(false)}
@@ -3874,7 +3890,7 @@ export default function App({
               </span>
               <button type="button" className="secondary" onClick={handleStopCamera}>Stop Camera</button>
             </div>
-            {preferences.showDebugTools && <div className="tracking-legend" aria-label="Tracking overlay legend">
+            {canWrite && preferences.showDebugTools && <div className="tracking-legend" aria-label="Tracking overlay legend">
               <span><i className="decoded-anchor-key" />Last decoded QR</span>
               <span><i className="tracked-object-key" />Tracked object</span>
             </div>}

@@ -1,6 +1,6 @@
 import { ManagedIdentityCredential } from '@azure/identity';
 import { Pool, types, type PoolClient, type PoolConfig, type QueryResultRow } from 'pg';
-import { postgresSchema } from './postgresSchema.js';
+import { accessRequestsSchema, accessRolesSchema, postgresSchema } from './postgresSchema.js';
 
 // Counts, sums and row_number return int8 in PostgreSQL. Application IDs and counts
 // are JavaScript numbers; refuse values that would silently lose precision.
@@ -109,12 +109,21 @@ export async function openDatabase(config: DatabaseConfig = databaseConfig()): P
         )
       `);
       const applied = await tx.query('SELECT version FROM postgres_migrations ORDER BY version');
-      if (applied.rows.some(({ version }) => version !== 1)) {
+      if (applied.rows.some(({ version }) => ![1, 2, 3].includes(version))
+        || (applied.rowCount && applied.rows[0].version !== 1)) {
         throw new Error('Database contains an unsupported PostgreSQL migration version.');
       }
       if (!applied.rowCount) {
         await tx.query(postgresSchema);
         await tx.query('INSERT INTO postgres_migrations VALUES (1, $1)', [new Date().toISOString()]);
+      }
+      if (!applied.rows.some(({ version }) => version === 2)) {
+        await tx.query(accessRequestsSchema);
+        await tx.query('INSERT INTO postgres_migrations VALUES (2, $1)', [new Date().toISOString()]);
+      }
+      if (!applied.rows.some(({ version }) => version === 3)) {
+        await tx.query(accessRolesSchema);
+        await tx.query('INSERT INTO postgres_migrations VALUES (3, $1)', [new Date().toISOString()]);
       }
     });
     return db;
