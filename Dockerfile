@@ -16,6 +16,7 @@ ENV PORT=4175
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/dist-server ./dist-server
+COPY --from=build /app/public/page-shell.css /app/public/page-shell.js ./public/
 COPY --from=build /app/package.json ./package.json
 USER node
 EXPOSE 4175

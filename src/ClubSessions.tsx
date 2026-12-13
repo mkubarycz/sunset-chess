@@ -1,5 +1,14 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { createPortal } from 'react-dom'
+import { faBoxArchive } from '@fortawesome/free-solid-svg-icons/faBoxArchive'
 import type { ClubSession } from './SessionCard'
+
+export function SessionArchiveIcon() {
+  const [width, height, , , path] = faBoxArchive.icon
+  return <svg className="session-archive-icon" aria-hidden="true" viewBox={`0 0 ${width} ${height}`}>
+    {Array.isArray(path) ? path.map((d) => <path key={d} d={d} />) : <path d={path} />}
+  </svg>
+}
 
 function newestFirst(sessions: readonly ClubSession[]) {
   return [...sessions].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id - a.id)
@@ -10,7 +19,7 @@ function SessionDate({ session }: { session: ClubSession }) {
 }
 
 export function ClubSessionsMenu({
-  sessions, loaded, error, creating, onCreate, onSelect, onFindPast,
+  sessions, loaded, error, creating, onCreate, onSelect, onFindPast, canWrite = true,
 }: {
   sessions: readonly ClubSession[]
   loaded: boolean
@@ -19,6 +28,7 @@ export function ClubSessionsMenu({
   onCreate: () => void
   onSelect: (id: number) => void
   onFindPast: () => void
+  canWrite?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
@@ -26,12 +36,33 @@ export function ClubSessionsMenu({
   const menuRef = useRef<HTMLDivElement>(null)
   const menuId = useId()
   const activeSession = sessions.find((session) => session.active)
+  const [position, setPosition] = useState({ top: 0, right: 0 })
+
+  useLayoutEffect(() => {
+    if (!open) return
+    const positionMenu = () => {
+      const rect = triggerRef.current?.getBoundingClientRect()
+      if (rect) {
+        const width = Math.min(340, window.innerWidth - 28)
+        const left = Math.max(14, Math.min(rect.right - width, window.innerWidth - width - 14))
+        setPosition({ top: rect.bottom + 8, right: window.innerWidth - left - width })
+      }
+    }
+    positionMenu()
+    window.addEventListener('resize', positionMenu)
+    window.addEventListener('scroll', positionMenu, true)
+    return () => {
+      window.removeEventListener('resize', positionMenu)
+      window.removeEventListener('scroll', positionMenu, true)
+    }
+  }, [open])
 
   useEffect(() => {
     if (!open) return
     menuRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
     const onPointer = (event: PointerEvent) => {
-      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) setOpen(false)
+      if (event.target instanceof Node && !rootRef.current?.contains(event.target)
+        && !menuRef.current?.contains(event.target)) setOpen(false)
     }
     document.addEventListener('pointerdown', onPointer)
     return () => document.removeEventListener('pointerdown', onPointer)
@@ -44,6 +75,11 @@ export function ClubSessionsMenu({
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Tab') {
+      setOpen(false)
+      triggerRef.current?.focus()
+      return
+    }
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
@@ -66,9 +102,11 @@ export function ClubSessionsMenu({
   return (
     <div className="club-sessions-root" ref={rootRef}
       onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
+        if (!event.currentTarget.contains(event.relatedTarget)
+          && !menuRef.current?.contains(event.relatedTarget)) setOpen(false)
       }}>
-      <button type="button" className="club-sessions-trigger secondary"
+      <button type="button" className="club-sessions-trigger"
+        aria-label="Club Sessions" title="Club Sessions"
         ref={triggerRef} aria-haspopup="menu" aria-expanded={open} aria-controls={menuId}
         onClick={() => setOpen((value) => !value)}
         onKeyDown={(event) => {
@@ -77,18 +115,17 @@ export function ClubSessionsMenu({
             setOpen(true)
           }
         }}>
-        Club Sessions
         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></svg>
       </button>
-      {open && <div id={menuId} role="menu" aria-label="Club Sessions"
-        className="club-sessions-menu" ref={menuRef} onKeyDown={onKeyDown}>
-        <button type="button" role="menuitem" className="session-menu-action"
+      {open && createPortal(<div id={menuId} role="menu" aria-label="Club Sessions"
+        className="club-sessions-menu" style={position} ref={menuRef} onKeyDown={onKeyDown}>
+        {canWrite && <button type="button" role="menuitem" className="session-menu-action"
           disabled={!loaded || Boolean(error) || creating || Boolean(activeSession)}
           onClick={() => choose(onCreate)}>
           <span aria-hidden="true">+</span>
           {creating ? 'Creating Session...' : 'Create New Session'}
-        </button>
-        {activeSession && <p className="session-menu-hint">Close the active session before creating another.</p>}
+        </button>}
+        {canWrite && activeSession && <p className="session-menu-hint">Close the active session before creating another.</p>}
         <div role="separator" className="session-menu-divider" />
         <p className="session-menu-label">Recent sessions</p>
         {!loaded && !error && <p className="session-menu-hint">Loading club sessions...</p>}
@@ -110,7 +147,7 @@ export function ClubSessionsMenu({
           Find Past Sessions
           <span aria-hidden="true">&rarr;</span>
         </button>
-      </div>}
+      </div>, document.body)}
     </div>
   )
 }

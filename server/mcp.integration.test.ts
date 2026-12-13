@@ -14,6 +14,7 @@ import {
   isContainedPath,
 } from './httpServer.js';
 import { ChessRepository } from './repository.js';
+import { productVersion } from './version.js';
 
 function postChunks(
   port: number,
@@ -527,7 +528,7 @@ describe('Sunset Chess HTTP and MCP', () => {
         };
       }>;
     };
-    expect(contract.application.version).toBe('1.0.0');
+    expect(contract.application.version).toBe(productVersion);
     expect(contract.resources).toHaveProperty('check-in');
     expect(Object.keys(contract.resources.game.schemas.createInput?.properties ?? {}).sort())
       .toEqual(['blackPlayerId', 'eventId', 'whitePlayerId']);
@@ -593,7 +594,7 @@ describe('Sunset Chess HTTP and MCP', () => {
 
     const discovered = await app.client.callTool({ name: 'contract-discover', arguments: {} });
     expect(discovered.structuredContent).toMatchObject({
-      application: { version: '1.0.0' },
+      application: { version: productVersion },
       resources: { player: expect.any(Object) },
     });
     const queried = await app.client.callTool({
@@ -694,7 +695,7 @@ describe('Sunset Chess HTTP and MCP', () => {
     const health = await fetch(`http://127.0.0.1:${app.port}/health`);
     expect(health.status).toBe(200);
     expect(await health.json()).toMatchObject({
-      ok: true, version: '1.0.0', revision: process.env.SOURCE_REVISION ?? 'development',
+      ok: true, version: productVersion, revision: process.env.SOURCE_REVISION ?? 'development',
     });
     expect((await fetch(`http://127.0.0.1:${app.port}/`, {
       headers: { accept: 'text/html' },

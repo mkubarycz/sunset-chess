@@ -8,8 +8,9 @@
     "strict": true,
     "skipLibCheck": true,
     "types": ["node"],
+    "jsx": "react-jsx",
     "noEmit": false
   },
-  "include": ["server/**/*.ts"],
+  "include": ["server/**/*.ts", "server/**/*.tsx"],
   "exclude": ["server/**/*.test.ts", "server/testDatabase.ts"]
 }

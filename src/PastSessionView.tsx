@@ -4,7 +4,9 @@ import { Leaderboard } from './Leaderboard'
 import type { ClubSession } from './SessionCard'
 import { SessionHeader } from './SessionHeader'
 
-export function PastSessionView({ session, onDelete }: { session: ClubSession; onDelete: () => Promise<void> }) {
+export function PastSessionView({ session, onDelete, canWrite = true }: {
+  session: ClubSession; onDelete: () => Promise<void>; canWrite?: boolean
+}) {
   const [games, setGames] = useState<OngoingGame[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -39,7 +41,7 @@ export function PastSessionView({ session, onDelete }: { session: ClubSession; o
 
   return (
     <section className="past-session-view" aria-label={`Past club session: ${session.name}`}>
-      <SessionHeader session={session} onDelete={onDelete} />
+      <SessionHeader session={session} onDelete={onDelete} canWrite={canWrite} />
       <div className="workspace-with-games">
         <Leaderboard key={session.id} refreshKey={retry} variant="rail" eventId={session.id}
           title="Session Standings" readOnly />

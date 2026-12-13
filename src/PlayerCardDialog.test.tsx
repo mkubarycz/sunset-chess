@@ -61,6 +61,21 @@ async function expectGameHandoff() {
 }
 
 describe('PlayerCardDialog game history', () => {
+  it('allows User profile/history and game reads without name autosave, scanning, deletion or game mutations', async () => {
+    const activeGame = { ...game, result: null, finishedAt: null, canCancel: true }
+    const fetch = stubRequests(profile, new Response(JSON.stringify({ game: activeGame })))
+    const view = render(<PlayerCardDialog player={profile} onClose={vi.fn()} onMutate={vi.fn()} readOnly />)
+    expect(await screen.findByRole('table', { name: 'Elo history for Alice' })).toBeVisible()
+    expect(screen.queryByRole('textbox', { name: 'Player name' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Scan Code|Delete player/ })).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: /Open game 9 from/ }))
+    const details = await screen.findByRole('dialog', { name: 'Table 2 game details' })
+    expect(within(details).queryByRole('combobox')).not.toBeInTheDocument()
+    expect(within(details).queryByRole('button', { name: /Wins|Draw|Scan|Switch/ })).not.toBeInTheDocument()
+    view.unmount()
+    expect(fetch.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true)
+  })
+
   it('labels outcomes and opponents from history, including draws with nonzero Elo changes and older games', async () => {
     stubRequests({
       ...profile,

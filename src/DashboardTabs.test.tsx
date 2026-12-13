@@ -42,23 +42,23 @@ describe('DashboardTabs', () => {
     expect(onOpen).toHaveBeenCalledOnce()
   })
 
-  it('places a configuration action directly beside its tab', () => {
-    const onConfigure = vi.fn()
+  it('places a separately focusable control directly beside its tab without nesting buttons', () => {
+    const onOpen = vi.fn()
     render(<DashboardTabs selected="session-4" onSelect={() => undefined}
       tabs={[{
         id: 'session-4',
         label: 'Oct 2 Club Session',
-        action: { label: 'Configure Oct 2 Club Session', onClick: onConfigure },
+        adjacentControl: <button type="button" onClick={onOpen}>Club Sessions</button>,
       }]}>
       {{ 'session-4': <p>Session standings</p> }}
     </DashboardTabs>)
 
     const tab = screen.getByRole('tab', { name: 'Oct 2 Club Session' })
-    const configure = screen.getByRole('button', { name: 'Configure Oct 2 Club Session' })
-    expect(tab.parentElement).toContainElement(configure)
+    const menu = screen.getByRole('button', { name: 'Club Sessions' })
+    expect(tab.parentElement).toContainElement(menu)
     expect(tab.parentElement).toHaveAttribute('data-selected', 'true')
-    expect(configure.querySelector('svg')).toBeInTheDocument()
-    fireEvent.click(configure)
-    expect(onConfigure).toHaveBeenCalledOnce()
+    expect(tab).not.toContainElement(menu)
+    fireEvent.click(menu)
+    expect(onOpen).toHaveBeenCalledOnce()
   })
 })

@@ -1,9 +1,10 @@
 // @vitest-environment node
 import { randomBytes, createHash } from 'node:crypto';
 import { request, type Server } from 'node:http';
+import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { EncryptJWT, generateKeyPair, SignJWT, type JWTPayload } from 'jose';
+import { EncryptJWT, exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose';
 import {
   createEntraAuthentication,
   readEntraAuthConfig,
@@ -13,10 +14,15 @@ import {
 import { allowedHostAuthority, allowedOriginValue, createSunsetServer } from './httpServer.js';
 import type { ChessRepository } from './repository.js';
 import type { Database } from './database.js';
+import { PostgresAccessRequestStore, type AccessRequestStore, type AccessIdentity } from './accessRequests.js';
+import { testDatabase } from './testDatabase.js';
+
+const { JSDOM }: { JSDOM: new (html: string) => { window: { document: Document } } } =
+  createRequire(import.meta.url)('jsdom');
 
 const tenantId = 'f3fd9065-a1e6-491e-959a-c53386be12df';
 const clientId = '4806532f-24c4-4f98-8e13-ae36f08bdb73';
-const userId = '3511471e-4007-427b-a630-d17c422c29fe';
+const userId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 const otherId = '11111111-2222-4333-8444-555555555555';
 const origin = 'https://chess.example.test';
 const issuer = `https://login.microsoftonline.com/${tenantId}/v2.0`;
@@ -53,17 +59,24 @@ async function token(
     .sign(options.privateKey ?? keys.privateKey);
 }
 
-async function fixture(overrides: Partial<EntraAuthConfig> = {}) {
+async function fixture(overrides: Partial<EntraAuthConfig> = {}, accessRequests?: AccessRequestStore) {
   let time = initialTime;
   let authorization: Parameters<NonNullable<EntraAuthDependencies['oidc']>['authorizationUrl']>[0];
   let nonceOverride: string | undefined;
   let idClaims: JWTPayload = {};
+  let tokenOptions: Parameters<typeof token>[1] = {};
+  const requesterJwk = {
+    ...await exportJWK(keys.publicKey), kid: 'test-key',
+    issuer: 'https://login.microsoftonline.com/{tenantid}/v2.0',
+  };
   const redeem = vi.fn<NonNullable<EntraAuthDependencies['oidc']>['redeem']>(async () => ({
-    idToken: await token({ nonce: nonceOverride ?? authorization.nonce, ...idClaims }),
+    idToken: await token({ nonce: nonceOverride ?? authorization.nonce, ...idClaims }, tokenOptions),
   }));
   const auth = createEntraAuthentication({ ...config, ...overrides }, {
     now: () => time,
     signingKey: async () => keys.publicKey,
+    requesterJwks: { keys: [requesterJwk] },
+    accessRequests,
     oidc: {
       authorizationUrl: async (value) => {
         authorization = value;
@@ -101,8 +114,8 @@ async function fixture(overrides: Partial<EntraAuthConfig> = {}) {
     req.on('error', reject);
     req.end(options.body);
   });
-  const login = async () => {
-    const start = await call('/auth/login?returnTo=https://evil.example');
+  const login = async (path = '/auth/login?returnTo=https://evil.example') => {
+    const start = await call(path);
     expect(start.status).toBe(302);
     const pending = start.headers['set-cookie']![0].split(';')[0];
     return {
@@ -110,8 +123,8 @@ async function fixture(overrides: Partial<EntraAuthConfig> = {}) {
       state: new URL(start.headers.location!).searchParams.get('state')!,
     };
   };
-  const session = async () => {
-    const { pending, state } = await login();
+  const session = async (path?: string) => {
+    const { pending, state } = await login(path);
     const callback = await call(`/auth/callback?code=synthetic-code&state=${state}`, {
       headers: { cookie: pending },
     });
@@ -127,6 +140,8 @@ async function fixture(overrides: Partial<EntraAuthConfig> = {}) {
     advance: (milliseconds: number) => { time += milliseconds; },
     nonce: (value: string) => { nonceOverride = value; },
     idClaims: (value: JWTPayload) => { idClaims = value; },
+    tokenOptions: (value: Parameters<typeof token>[1]) => { tokenOptions = value; },
+    keyIssuer: (value: string) => { requesterJwk.issuer = value; },
   };
 }
 
@@ -192,7 +207,7 @@ describe('MSAL authorization-code transaction and browser session', () => {
     const { pending, state } = await f.login();
     const args = f.authorization();
     expect(args).toMatchObject({
-      redirectUri: `${origin}/auth/callback`, scopes: ['openid', 'profile'],
+      redirectUri: `${origin}/auth/callback`, scopes: ['openid', 'profile', 'email'],
       codeChallengeMethod: 'S256', responseMode: 'query',
     });
     expect(pending).not.toContain(state);
@@ -216,9 +231,23 @@ describe('MSAL authorization-code transaction and browser session', () => {
     const info = await f.call('/auth/session', { headers: { cookie: session } });
     expect(JSON.parse(info.body)).toEqual({
       authenticated: true, userId, expiresAt: initialTime + 3600_000,
+      role: 'admin', canWrite: true, canReviewAccess: false,
+      displayName: 'Microsoft account', requiresFreshSignIn: true,
     });
     expect(info.headers['cache-control']).toBe('no-store');
     expect(info.body).not.toContain('synthetic-code');
+  });
+
+  it('retains signed Microsoft username in legacy approved sessions as display-only metadata', async () => {
+    const f = await fixture();
+    f.idClaims({ name: 'Synthetic teacher', preferred_username: 'teacher@example.test', email: 'different@example.test' });
+    const session = await f.session();
+    const result = await f.call('/auth/session', { headers: { cookie: session } });
+    expect(JSON.parse(result.body)).toMatchObject({
+      displayName: 'teacher@example.test', requiresFreshSignIn: false, userId, role: 'admin',
+    });
+    expect(result.body).not.toContain('different@example.test');
+    expect((await f.call('/auth/session')).body).not.toContain('teacher@example.test');
   });
 
   it.each(['missing-cookie', 'wrong-state', 'duplicate-state', 'expired-state', 'tampered-cookie', 'provider-error'])(
@@ -357,13 +386,739 @@ describe('MSAL authorization-code transaction and browser session', () => {
   });
 });
 
-describe('delegated bearer authorization', () => {
+describe('configured authentication and delegated authorization', () => {
   it('permits scoped access by the approved tenant user, including non-browser mutations', async () => {
     const f = await fixture();
     const accessToken = await token({ scp: 'openid access_as_user', azp: otherId });
     const headers = { authorization: `Bearer ${accessToken}` };
     expect((await f.call('/api/sessions', { headers })).status).toBe(200);
     expect((await f.call('/api/sessions', { method: 'POST', headers })).status).toBe(201);
+  });
+
+  async function requestFixture(browserIdentity?: AccessIdentity) {
+    const { db } = await testDatabase();
+    const store = new PostgresAccessRequestStore(db);
+    const f = await fixture({
+      accessRequests: { ownerUserId: userId, ...(browserIdentity ? { browserIdentity } : {}) },
+    }, store);
+    const signIn = async (
+      identity: AccessIdentity,
+      path = '/auth/login',
+      name = 'Synthetic teacher',
+      profile: JWTPayload = {},
+    ) => {
+      f.idClaims({ ...profile, tid: identity.tenantId, oid: identity.userId, name });
+      f.tokenOptions({ issuer: `https://login.microsoftonline.com/${identity.tenantId}/v2.0` });
+      const { pending, state } = await f.login(path);
+      const response = await f.call(`/auth/callback?code=synthetic-code&state=${state}`, {
+        headers: { cookie: pending },
+      });
+      const cookie = (response.headers['set-cookie'] ?? [])
+        .filter((header) => !header.includes('Max-Age=0'))
+        .map((header) => header.split(';')[0]).join('; ');
+      return { response, cookie };
+    };
+    const ownerSession = async () => {
+      f.idClaims({});
+      f.tokenOptions({});
+      f.keyIssuer('https://login.microsoftonline.com/{tenantid}/v2.0');
+      return f.session();
+    };
+    const submitRequest = (cookie: string) => f.call('/auth/request-access', {
+      method: 'POST', headers: { cookie, origin },
+    });
+    return { ...f, store, signIn, ownerSession, submitRequest };
+  }
+
+  describe('opt-in browser access requests', () => {
+    const foreignTenant = '55555555-2222-4333-8444-555555555555';
+    const consumerTenant = '9188040d-6c67-4c5b-b112-36a304b66dad';
+    const requester = { tenantId: foreignTenant, userId: otherId };
+
+    it('requires a complete explicit owner opt-in without broadening the default mode', () => {
+      const env = {
+        SUNSET_CHESS_PUBLIC_ORIGIN: origin, ENTRA_TENANT_ID: tenantId, ENTRA_CLIENT_ID: clientId,
+        ENTRA_CLIENT_SECRET: config.clientSecret, SUNSET_CHESS_SESSION_SECRET: config.sessionSecret,
+        ENTRA_ALLOWED_USER_IDS: userId,
+      };
+      for (const patch of [
+        { ENTRA_ACCESS_REQUESTS_ENABLED: 'true' },
+        { ENTRA_OWNER_USER_ID: userId },
+        { ENTRA_ACCESS_REQUESTS_ENABLED: 'false', ENTRA_OWNER_USER_ID: userId },
+        { ENTRA_ACCESS_REQUESTS_ENABLED: 'yes' },
+        { ENTRA_ACCESS_REQUESTS_ENABLED: 'true', ENTRA_OWNER_USER_ID: otherId },
+        { ENTRA_ACCESS_REQUESTS_ENABLED: 'true', ENTRA_OWNER_USER_ID: 'teacher@example.test' },
+        { ENTRA_OWNER_BROWSER_TENANT_ID: foreignTenant, ENTRA_OWNER_BROWSER_USER_ID: otherId },
+        {
+          ENTRA_ACCESS_REQUESTS_ENABLED: 'true', ENTRA_OWNER_USER_ID: userId,
+          ENTRA_OWNER_BROWSER_TENANT_ID: foreignTenant,
+        },
+        {
+          ENTRA_ACCESS_REQUESTS_ENABLED: 'true', ENTRA_OWNER_USER_ID: userId,
+          ENTRA_OWNER_BROWSER_USER_ID: otherId,
+        },
+        {
+          ENTRA_ACCESS_REQUESTS_ENABLED: 'true', ENTRA_OWNER_USER_ID: userId,
+          ENTRA_OWNER_BROWSER_TENANT_ID: foreignTenant, ENTRA_OWNER_BROWSER_USER_ID: 'owner@example.test',
+        },
+        {
+          ENTRA_ACCESS_REQUESTS_ENABLED: 'true', ENTRA_OWNER_USER_ID: userId,
+          ENTRA_OWNER_BROWSER_TENANT_ID: 'not-a-tenant', ENTRA_OWNER_BROWSER_USER_ID: otherId,
+        },
+      ]) expect(() => readEntraAuthConfig({ ...env, ...patch })).toThrow();
+      expect(readEntraAuthConfig({ ...env, ENTRA_ACCESS_REQUESTS_ENABLED: 'false' })).toEqual(config);
+      const enabled = readEntraAuthConfig({
+        ...env, ENTRA_ACCESS_REQUESTS_ENABLED: 'true', ENTRA_OWNER_USER_ID: userId,
+      });
+      expect(enabled.accessRequests).toEqual({ ownerUserId: userId });
+      expect(() => createEntraAuthentication(enabled)).toThrow('persistent request storage');
+      expect(readEntraAuthConfig({
+        ...env, ENTRA_ACCESS_REQUESTS_ENABLED: 'true', ENTRA_OWNER_USER_ID: userId,
+        ENTRA_OWNER_BROWSER_TENANT_ID: consumerTenant, ENTRA_OWNER_BROWSER_USER_ID: otherId,
+      }).accessRequests).toEqual({
+        ownerUserId: userId, browserIdentity: { tenantId: consumerTenant, userId: otherId },
+      });
+    });
+
+    it('offers only standard native Microsoft sign-in before authentication and preserves restrictive CSP', async () => {
+      const f = await requestFixture();
+      const requestAccess = vi.spyOn(f.store, 'request');
+      const landing = await f.call('/', { headers: { accept: 'text/html' } });
+      expect(landing.status).toBe(200);
+      expect(landing.body).toContain('<a class="primary-action" href="/auth/login">Sign in with Microsoft</a>');
+      expect(landing.body).not.toContain('Request access');
+      expect(landing.body).not.toContain('Owner /');
+      expect(landing.body).not.toContain('Already approved?');
+      expect(landing.body).not.toContain('/auth/legacy-login');
+      expect(landing.body).not.toMatch(/<form\b/i);
+      expect(landing.headers['content-security-policy']).toContain("form-action 'self'");
+      expect(landing.headers.location).toBeUndefined();
+      const anonymous = new JSDOM(landing.body).window.document;
+      expect(anonymous.querySelector('header a')?.getAttribute('href')).toBe('/');
+      expect(anonymous.querySelector('.auth-session, .page-nav')).toBeNull();
+      const nonce = anonymous.querySelector('style')?.getAttribute('nonce');
+      expect(landing.headers['content-security-policy']).toContain(`style-src 'nonce-${nonce}'`);
+      expect(landing.headers['content-security-policy']).toContain(`script-src 'nonce-${nonce}'`);
+      expect(anonymous.querySelector('script')?.getAttribute('nonce')).toBe(nonce);
+      expect(landing.headers['content-security-policy']).not.toContain('unsafe-inline');
+      expect(f.redeem).not.toHaveBeenCalled();
+      await f.login('/auth/login');
+      expect(f.authorization()).toMatchObject({
+        authority: 'https://login.microsoftonline.com/common',
+        scopes: ['openid', 'profile', 'email'], codeChallengeMethod: 'S256',
+      });
+      const owner = await f.ownerSession();
+      expect(f.authorization().authority).toBe('https://login.microsoftonline.com/common');
+      expect(f.redeem.mock.lastCall?.[0].authority).toBe(f.authorization().authority);
+      const info = await f.call('/auth/session', { headers: { cookie: owner } });
+      expect(JSON.parse(info.body).accessRequestsUrl).toBe('/auth/access-requests');
+      const selfReview = await f.call(`/auth/access-requests/${tenantId}/${userId}/revoke`, {
+        method: 'POST', headers: { cookie: owner, origin },
+      });
+      expect(selfReview.status).toBe(403);
+      expect(await f.store.list(0)).toEqual([]);
+      expect(requestAccess).not.toHaveBeenCalled();
+    });
+
+    it('shares signed-in welcome/review navigation with escaped actual owner names and safe explicit logout', async () => {
+        const f = await requestFixture();
+        const owner = await f.signIn({ tenantId, userId }, '/auth/login', 'Synthetic owner', {
+          preferred_username: '<Owner & "account">', email: 'display-only@example.test',
+        });
+        expect(JSON.parse((await f.call('/auth/session', { headers: { cookie: owner.cookie } })).body))
+          .toMatchObject({ displayName: '<Owner & "account">', requiresFreshSignIn: false, role: 'admin' });
+        for (const path of ['/auth/welcome', '/auth/access-requests']) {
+          const response = await f.call(path, { headers: { cookie: owner.cookie } });
+          const document = new JSDOM(response.body).window.document;
+          expect(document.querySelector('header a[aria-label="Sunset Chess home"]')?.getAttribute('href')).toBe('/');
+          expect(document.querySelector('.auth-session summary')?.textContent).toBe('<Owner & "account">');
+          expect(document.querySelector('header a[href="/auth/access-requests"]')).not.toBeNull();
+          expect(document.querySelector('form[action="/auth/logout"]')?.getAttribute('method')).toBe('post');
+          expect(document.querySelector('.auth-session button')?.textContent).toBe('Sign out');
+          expect(document.querySelector('Owner')).toBeNull();
+          expect(document.querySelector('header')?.textContent).not.toMatch(/Start Camera|Stop Camera/);
+          expect(response.body).not.toContain('display-only@example.test');
+        }
+        expect((await f.call('/auth/logout', { headers: { cookie: owner.cookie } })).status).toBe(405);
+        expect((await f.call('/auth/logout', { method: 'POST', headers: { cookie: owner.cookie } })).status).toBe(403);
+        expect((await f.call('/auth/logout', { method: 'POST', headers: { cookie: owner.cookie, origin } })).headers.location)
+          .toBe('/auth/signed-out');
+        const signedOut = new JSDOM((await f.call('/auth/signed-out')).body).window.document;
+        expect(signedOut.querySelector('.auth-session, .page-nav')).toBeNull();
+      });
+
+    it('uses the current verified own profile for old cookies without changing role/email metadata or exposing admin links to Users', async () => {
+        const f = await requestFixture();
+        await f.store.request(requester, 'Synthetic current name', { username: 'Current username', email: 'profile@example.test' });
+        await f.store.review(requester, 'approved', { tenantId, userId });
+        const previous = await f.store.get(requester);
+        const older = await new EncryptJWT({ tid: foreignTenant, oid: otherId, displayName: 'Stale cookie name' })
+          .setProtectedHeader({ alg: 'dir', enc: 'A256GCM' })
+          .setIssuer(origin).setAudience('sunset-chess:session')
+          .setIssuedAt(initialTime / 1000).setExpirationTime(initialTime / 1000 + 3600)
+          .encrypt(Buffer.from(config.sessionSecret, 'base64url'));
+        const cookie = `__Host-sunset-session=${older}`;
+        expect(JSON.parse((await f.call('/auth/session', { headers: { cookie } })).body)).toMatchObject({
+          displayName: 'Current username', requiresFreshSignIn: false, role: 'user', canWrite: false,
+        });
+        const document = new JSDOM((await f.call('/auth/welcome', { headers: { cookie } })).body).window.document;
+        expect(document.querySelector('.auth-session summary')?.textContent).toBe('Current username');
+        expect(document.querySelector('header a[href="/"]')?.textContent).toContain('Sunset Chess');
+        expect(document.querySelector('header a[href="/auth/access-requests"]')).toBeNull();
+        expect(await f.store.get(requester)).toEqual(previous);
+    });
+
+    it('retains the private tenant-specific recovery route separately from standard owner sign-in', async () => {
+      const f = await requestFixture();
+      const recovery = await f.session('/auth/legacy-login');
+      expect(f.authorization().authority).toBe(`https://login.microsoftonline.com/${tenantId}`);
+      expect((await f.call('/api/sessions', { headers: { cookie: recovery } })).status).toBe(200);
+      await f.ownerSession();
+      expect(f.authorization().authority).toBe('https://login.microsoftonline.com/common');
+    });
+
+    it('reports only the current authenticated identity privately without granting club access or resubmitting a request', async () => {
+      const f = await requestFixture();
+      const requestAccess = vi.spyOn(f.store, 'request');
+      const signedIn = await f.signIn(requester);
+      const ownStatus = await f.call('/auth/access-status?format=json', { headers: { cookie: signedIn.cookie } });
+      expect(ownStatus.status).toBe(200);
+      expect(JSON.parse(ownStatus.body)).toEqual({
+        authenticated: true, identity: requester, approved: false, accessStatus: 'pending',
+        owner: false, signInAuthority: 'common', authenticatedAt: initialTime,
+        expiresAt: initialTime + 3600_000,
+      });
+      expect(ownStatus.headers['cache-control']).toBe('no-store');
+      expect(ownStatus.body).not.toContain(config.clientSecret);
+      expect(ownStatus.body).not.toContain(userId);
+      expect(ownStatus.body).not.toContain(signedIn.cookie);
+      expect(await f.store.list(0)).toHaveLength(1);
+      expect(requestAccess).toHaveBeenCalledTimes(1);
+      expect(f.listSessions).not.toHaveBeenCalled();
+      expect((await f.call('/api/sessions', { headers: { cookie: signedIn.cookie } })).status).toBe(401);
+      expect((await f.call('/auth/access-status?format=json')).status).toBe(401);
+      expect((await f.call('/auth/access-status?format=json', {
+        headers: { cookie: `${signedIn.cookie}broken` },
+      })).status).toBe(401);
+    });
+
+    it('does not promote a consumer pending identity to owner without verified explicit configuration', async () => {
+      const f = await requestFixture();
+      const consumerIdentity = { tenantId: consumerTenant, userId: otherId };
+      const retained = await f.store.request(consumerIdentity, 'Owner display label');
+      const common = await f.signIn(consumerIdentity, '/auth/login', 'Owner display label');
+      expect(common.response.headers.location).toBe('/auth/access-status');
+      const info = await f.call('/auth/access-status?format=json', { headers: { cookie: common.cookie } });
+      expect(JSON.parse(info.body)).toMatchObject({
+        authenticated: true, approved: false, owner: false,
+        identity: consumerIdentity, accessStatus: 'pending', signInAuthority: 'common',
+      });
+      expect((await f.call('/auth/access-requests', { headers: { cookie: common.cookie } })).status).toBe(401);
+      expect(await f.store.get(consumerIdentity)).toEqual(retained);
+    });
+
+    it('keeps old not-requested cookies honest and status GETs read-only without a request button', async () => {
+      const f = await requestFixture();
+      const requestAccess = vi.spyOn(f.store, 'request');
+      const older = await new EncryptJWT({ tid: foreignTenant, oid: otherId })
+        .setProtectedHeader({ alg: 'dir', enc: 'A256GCM' })
+        .setIssuer(origin).setAudience('sunset-chess:access')
+        .setIssuedAt(initialTime / 1000).setExpirationTime(initialTime / 1000 + 3600)
+        .encrypt(Buffer.from(config.sessionSecret, 'base64url'));
+      const status = await f.call('/auth/access-status?format=json', {
+        headers: { cookie: `__Host-sunset-access=${older}` },
+      });
+      expect(status.status).toBe(200);
+      expect(JSON.parse(status.body)).toMatchObject({
+        authenticated: true, approved: false, owner: false, identity: requester,
+        accessStatus: 'not_requested', signInAuthority: null, authenticatedAt: null,
+      });
+      for (let reload = 0; reload < 2; reload += 1) {
+        const page = await f.call('/auth/access-status', {
+          headers: { cookie: `__Host-sunset-access=${older}` },
+        });
+        expect(page.status).toBe(200);
+        expect(page.body).toContain('No access request has been submitted');
+        expect(page.body).toContain('Sign in with Microsoft again to submit one automatically');
+        expect(page.body).toContain('<a href="/auth/login">Sign in with Microsoft</a>');
+        expect(page.body).not.toContain('Check back soon');
+        expect(page.body).not.toContain('Request access');
+        expect(new JSDOM(page.body).window.document.querySelector('main form, main button')).toBeNull();
+        expect(page.body).toContain('Your name is unavailable. Sign in again to refresh your profile.');
+      }
+      expect(requestAccess).not.toHaveBeenCalled();
+      expect(await f.store.list(0)).toEqual([]);
+      expect((await f.submitRequest(`__Host-sunset-access=${older}`)).status).toBe(303);
+      expect(requestAccess).toHaveBeenCalledTimes(1);
+      expect((await f.store.get(requester))?.status).toBe('pending');
+    });
+
+    it('restores an explicitly verified guest-owner browser identity through the STANDARD common sign-in without changing stored decisions', async () => {
+      const browserIdentity = { tenantId: consumerTenant, userId: otherId };
+      const f = await requestFixture(browserIdentity);
+      const retained = await f.store.request(browserIdentity, 'Existing owner request');
+      const requestAccess = vi.spyOn(f.store, 'request');
+      const common = await f.signIn(browserIdentity);
+      expect(f.authorization().authority).toBe('https://login.microsoftonline.com/common');
+      expect(common.response.headers.location).toBe('/');
+      expect((await f.call('/', { headers: { cookie: common.cookie, accept: 'text/html' } })).body)
+        .toContain('id="root"');
+      const session = await f.call('/auth/session', { headers: { cookie: common.cookie } });
+      expect(session.status).toBe(200);
+      expect(JSON.parse(session.body).accessRequestsUrl).toBe('/auth/access-requests');
+      const status = await f.call('/auth/access-status?format=json', { headers: { cookie: common.cookie } });
+      expect(JSON.parse(status.body)).toMatchObject({
+        authenticated: true, approved: true, owner: true, identity: browserIdentity,
+        signInAuthority: 'common', authenticatedAt: initialTime,
+      });
+      const review = await f.call('/auth/access-requests', { headers: { cookie: common.cookie } });
+      expect(review.status).toBe(200);
+      expect(review.body).toContain('Configured owner');
+      expect(review.body).not.toContain(`/auth/access-requests/${consumerTenant}/${otherId}/approve`);
+      for (const action of ['deny', 'revoke', 'role/user']) {
+        expect((await f.call(`/auth/access-requests/${consumerTenant}/${otherId}/${action}`, {
+          method: 'POST', headers: { cookie: common.cookie, origin },
+        })).status).toBe(403);
+      }
+      expect(await f.store.get(browserIdentity)).toEqual({ ...retained, displayName: 'Synthetic teacher' });
+      expect(requestAccess).not.toHaveBeenCalled();
+      const agentToken = await token(
+        { tid: consumerTenant, oid: otherId, scp: 'access_as_user' },
+        { issuer: `https://login.microsoftonline.com/${consumerTenant}/v2.0` },
+      );
+      expect((await f.call('/mcp', {
+        method: 'POST', headers: { authorization: `Bearer ${agentToken}` },
+      })).status).toBe(401);
+      const differentRealm = await f.signIn({ tenantId: foreignTenant, userId: otherId });
+      expect(differentRealm.response.headers.location).toBe('/auth/access-status');
+      expect((await f.call('/auth/access-requests', { headers: { cookie: differentRealm.cookie } })).status).toBe(401);
+      const originalOwner = await f.ownerSession();
+      expect((await f.call('/auth/access-requests', { headers: { cookie: originalOwner } })).status).toBe(200);
+    });
+
+    it.each([tenantId, foreignTenant, consumerTenant])(
+      'gates %s requests through approval and rechecks revocation on existing browser sessions',
+      async (requesterTenant) => {
+        const f = await requestFixture();
+        const requestAccess = vi.spyOn(f.store, 'request');
+        const identity = { ...requester, tenantId: requesterTenant };
+        if (requesterTenant === consumerTenant) {
+          f.keyIssuer(`https://login.microsoftonline.com/${consumerTenant}/v2.0`);
+        }
+        const pending = await f.signIn(identity, '/auth/login', '<script>alert("teacher")</script>');
+        expect(pending.response.status).toBe(302);
+        expect(pending.response.headers.location).toBe('/auth/access-status');
+        expect(f.redeem.mock.lastCall?.[0].authority).toBe('https://login.microsoftonline.com/common');
+        const saved = await f.store.get(identity);
+        expect(saved).toMatchObject({ ...identity, status: 'pending', displayName: '<script>alert("teacher")</script>' });
+        expect(requestAccess).toHaveBeenCalledTimes(1);
+        const unapproved = await f.call('/auth/access-status', { headers: { cookie: pending.cookie } });
+        expect(unapproved.body).toContain('An access request has been submitted for administrator review');
+        expect(unapproved.body).toContain('Check back soon');
+        expect(unapproved.body).not.toContain('Request access');
+        const pendingDocument = new JSDOM(unapproved.body).window.document;
+        expect(pendingDocument.querySelector('main form, main button')).toBeNull();
+        expect(pendingDocument.querySelector('form[action="/auth/logout"]')?.getAttribute('method')).toBe('post');
+        expect(pendingDocument.querySelector('.page-nav')?.textContent).not.toContain('Settings');
+        expect(pendingDocument.querySelector('.page-nav')?.textContent).toContain('<script>alert("teacher")</script>');
+        expect(unapproved.body).not.toContain('<script>alert("teacher")</script>');
+        expect((await f.call('/auth/request-access', { headers: { cookie: pending.cookie } })).status).toBe(302);
+        const stillPending = await f.signIn(identity, '/auth/login', '<script>alert("teacher")</script>');
+        expect(stillPending.response.headers.location).toBe('/auth/access-status');
+        expect(await f.store.get(identity)).toEqual(saved);
+        expect(requestAccess).toHaveBeenCalledTimes(1);
+        const rejectedRequestOrigins: Record<string, string>[] = [
+          {}, { origin: 'https://evil.example' }, { origin, 'sec-fetch-site': 'cross-site' },
+        ];
+        for (const headers of rejectedRequestOrigins) {
+          expect((await f.call('/auth/request-access', {
+            method: 'POST', headers: { cookie: pending.cookie, ...headers },
+          })).status).toBe(403);
+        }
+        expect(await f.store.get(identity)).toEqual(saved);
+        expect((await f.call('/auth/request-access', { method: 'POST', headers: { origin } })).status).toBe(401);
+        expect((await f.submitRequest(pending.cookie)).status).toBe(303);
+        expect((await f.submitRequest(pending.cookie)).status).toBe(303);
+        expect((await f.call('/auth/access-status', { headers: { cookie: pending.cookie } })).body)
+          .toContain('Check back soon');
+        expect(requestAccess).toHaveBeenCalledTimes(1);
+        for (const path of ['/api/sessions', '/api/contract', '/.well-known/sunset-chess-contract', '/assets/app.js', '/mcp']) {
+          expect((await f.call(path, {
+            method: path === '/mcp' ? 'POST' : 'GET', headers: { cookie: pending.cookie, origin },
+          })).status, path).toBe(401);
+        }
+        expect(f.listSessions).not.toHaveBeenCalled();
+        const owner = await f.ownerSession();
+        const review = await f.call('/auth/access-requests', { headers: { cookie: owner } });
+        expect(review.status).toBe(200);
+        expect(review.body).toContain('&lt;script&gt;alert(&quot;teacher&quot;)&lt;/script&gt;');
+        expect(review.body).not.toContain('<script>');
+        expect(review.headers['content-security-policy']).toContain("form-action 'self'");
+        const base = `/auth/access-requests/${identity.tenantId}/${identity.userId}`;
+        expect(review.body).toContain(`<form method="post" action="${base}/approve">`);
+        expect((await f.call(`${base}/approve`, { headers: { cookie: owner } })).status).toBe(405);
+        const rejectedOrigins: Record<string, string>[] = [
+          {}, { origin, 'sec-fetch-site': 'cross-site' }, { origin: 'https://evil.example' },
+        ];
+        for (const headers of rejectedOrigins) {
+          expect((await f.call(`${base}/approve`, {
+            method: 'POST', headers: { cookie: owner, ...headers },
+          })).status).toBe(403);
+        }
+        expect((await f.store.get(identity))?.status).toBe('pending');
+        expect((await f.call(`${base}/approve`, {
+          method: 'POST', headers: { cookie: owner, origin },
+        })).status).toBe(302);
+        const approvedRecord = await f.store.get(identity);
+        const returning = await f.signIn(identity, '/auth/login', '<script>alert("teacher")</script>');
+        expect(returning.response.headers.location).toBe('/');
+        expect((await f.call('/api/sessions', { headers: { cookie: returning.cookie } })).status).toBe(200);
+        expect(await f.store.get(identity)).toEqual(approvedRecord);
+        expect(requestAccess).toHaveBeenCalledTimes(1);
+        const upgrade = await f.call('/auth/access-status', { headers: { cookie: pending.cookie } });
+        expect(upgrade.headers.location).toBe('/');
+        const browser = upgrade.headers['set-cookie']!.find((header) =>
+          header.startsWith('__Host-sunset-session='))!.split(';')[0];
+        expect((await f.call('/api/sessions', { headers: { cookie: browser } })).status).toBe(200);
+        const dashboard = await f.call('/', { headers: { cookie: browser, accept: 'text/html' } });
+        expect(dashboard.status).toBe(200);
+        expect(dashboard.body).toContain('id="root"');
+        expect(JSON.parse((await f.call('/auth/session', { headers: { cookie: browser } })).body)
+          .accessRequestsUrl).toBeUndefined();
+        for (const path of ['/auth/access-requests', `${base}/deny`]) {
+          expect((await f.call(path, {
+            method: path.endsWith('/deny') ? 'POST' : 'GET', headers: { cookie: browser, origin },
+          })).status).toBe(403);
+        }
+        const delegated = await token(
+          { tid: identity.tenantId, oid: identity.userId, scp: 'access_as_user' },
+          { issuer: `https://login.microsoftonline.com/${identity.tenantId}/v2.0` },
+        );
+        expect((await f.call('/api/sessions', {
+          headers: { authorization: `Bearer ${delegated}`, cookie: browser },
+        })).status).toBe(401);
+        expect((await f.call(`${base}/revoke`, {
+          method: 'POST', headers: { cookie: owner, origin },
+        })).status).toBe(302);
+        for (const path of ['/api/sessions', '/api/contract', '/assets/app.js', '/mcp', '/auth/session']) {
+          const response = await f.call(path, {
+            method: path === '/mcp' ? 'POST' : 'GET', headers: { cookie: browser, origin },
+          });
+          expect(response.status, path).toBe(403);
+          expect(JSON.parse(response.body).code).toBe('access_revoked');
+        }
+        const repeated = await f.signIn(identity);
+        const revoked = await f.call('/auth/access-status', { headers: { cookie: repeated.cookie } });
+        expect(revoked.status).toBe(403);
+        expect(revoked.body).toContain('Access revoked');
+        expect(revoked.body).not.toContain('Request access');
+        expect(revoked.body).not.toContain('Check back soon');
+        expect(requestAccess).toHaveBeenCalledTimes(1);
+        expect(await f.store.list(0)).toHaveLength(1);
+      },
+    );
+
+    it('automatically submits a new request but never resets a denial on subsequent sign-in or POST', async () => {
+      const f = await requestFixture();
+      const requestAccess = vi.spyOn(f.store, 'request');
+      const signIn = await f.signIn(requester);
+      expect((await f.store.get(requester))?.status).toBe('pending');
+      expect((await f.call('/auth/access-status', { headers: { cookie: signIn.cookie } })).body)
+        .toContain('An access request has been submitted for administrator review');
+      await f.submitRequest(signIn.cookie);
+      const owner = await f.ownerSession();
+      await f.call(`/auth/access-requests/${foreignTenant}/${otherId}/deny`, {
+        method: 'POST', headers: { cookie: owner, origin },
+      });
+      const denied = await f.store.get(requester);
+      const repeated = await f.signIn(requester);
+      expect((await f.submitRequest(repeated.cookie)).status).toBe(303);
+      const status = await f.call('/auth/access-status', { headers: { cookie: repeated.cookie } });
+      expect(status.status).toBe(403);
+      expect(status.body).toContain('Access request denied');
+      expect(status.body).not.toContain('Check back soon');
+      expect(status.body).not.toContain('Request access');
+      expect(await f.store.get(requester)).toEqual(denied);
+      expect(requestAccess).toHaveBeenCalledTimes(1);
+      expect(await f.store.list(0)).toHaveLength(1);
+      expect((await f.call('/api/sessions', { headers: { cookie: repeated.cookie } })).status).toBe(401);
+    });
+
+    it('does not treat a matching object ID in another tenant as the owner', async () => {
+      const f = await requestFixture();
+      const otherOwner = { tenantId: foreignTenant, userId };
+      const pending = await f.signIn(otherOwner);
+      expect((await f.store.get(otherOwner))?.status).toBe('pending');
+      expect((await f.call('/auth/access-requests', { headers: { cookie: pending.cookie } })).status).toBe(401);
+    });
+
+    it('preserves full legacy allowlisted browser access as Admin without creating requests', async () => {
+      const { db } = await testDatabase();
+      const store = new PostgresAccessRequestStore(db);
+      const requestAccess = vi.spyOn(store, 'request');
+      const f = await fixture({
+        allowedUserIds: [userId, otherId], accessRequests: { ownerUserId: userId },
+      }, store);
+      f.idClaims({ oid: otherId });
+      const session = await f.session();
+      expect((await f.call('/api/sessions', { headers: { cookie: session } })).status).toBe(200);
+      expect((await f.call('/auth/access-requests', { headers: { cookie: session } })).status).toBe(200);
+      expect(JSON.parse((await f.call('/auth/session', { headers: { cookie: session } })).body)
+        .accessRequestsUrl).toBe('/auth/access-requests');
+      expect(requestAccess).not.toHaveBeenCalled();
+      expect(await store.list(0)).toEqual([]);
+    });
+
+    it('does not replace separately allowlisted delegated permissions with browser roles or approvals', async () => {
+      const { db } = await testDatabase();
+      const store = new PostgresAccessRequestStore(db);
+      const identity = { tenantId, userId: otherId };
+      await store.request(identity, 'Allowlisted delegated principal');
+      await store.review(identity, 'approved', { tenantId, userId });
+      const f = await fixture({
+        allowedUserIds: [userId, otherId], accessRequests: { ownerUserId: userId },
+      }, store);
+      f.idClaims({ oid: otherId });
+      const browser = await f.session();
+      const browserWrite = () => f.call('/api/sessions', {
+        method: 'POST', headers: { cookie: browser, origin },
+      });
+      expect((await browserWrite()).status).toBe(403);
+      const delegated = await token({ oid: otherId, scp: 'access_as_user' });
+      const delegatedWrite = () => f.call('/api/sessions', {
+        method: 'POST', headers: { authorization: `Bearer ${delegated}` },
+      });
+      expect((await delegatedWrite()).status).toBe(201);
+      await store.review(identity, 'revoked', { tenantId, userId });
+      expect((await browserWrite()).status).toBe(403);
+      expect((await delegatedWrite()).status).toBe(201);
+      const noScope = await token({ oid: otherId });
+      expect((await f.call('/api/sessions', {
+        headers: { authorization: `Bearer ${noScope}` },
+      })).status).toBe(401);
+    });
+
+    it('renders the branded access table with signed display labels, exact actions and icon-only role gears', async () => {
+      const f = await requestFixture();
+      await f.signIn(requester, '/auth/login', '<Teacher>', {
+        preferred_username: '<Username>', email: '<mail>@example.test',
+      });
+      const denied = { ...requester, userId: '22222222-2222-4333-8444-555555555555' };
+      const approved = { ...requester, userId: '33333333-2222-4333-8444-555555555555' };
+      const revoked = { ...requester, userId: '44444444-2222-4333-8444-555555555555' };
+      for (const [identity, name] of [[denied, 'Denied account'], [approved, 'Approved account'], [revoked, 'Revoked account']] as const) {
+        await f.store.request(identity, name);
+        await f.store.review(identity, 'approved', { tenantId, userId });
+      }
+      await f.store.review(denied, 'denied', { tenantId, userId });
+      await f.store.review(revoked, 'revoked', { tenantId, userId });
+      const ownerIdentity = { tenantId, userId };
+      await f.store.request(ownerIdentity, 'Configured owner');
+      const owner = await f.ownerSession();
+      const response = await f.call('/auth/access-requests', { headers: { cookie: owner } });
+      const document = new JSDOM(response.body).window.document;
+      expect(document.querySelector('header .brand-name')?.textContent).toBe('Sunset Chess');
+      expect(document.querySelector('header a[aria-label="Sunset Chess home"]')?.getAttribute('href')).toBe('/');
+      expect([...document.querySelectorAll('th')].map((header) => header.textContent))
+        .toEqual(['Username', 'Email', 'Status', 'Role', 'Actions']);
+      expect(document.querySelector('article')).toBeNull();
+      const rows = [...document.querySelectorAll('tbody tr')];
+      const row = (name: string) => rows.find((element) => element.firstElementChild?.textContent === name)!;
+      const buttons = (name: string) => [...row(name).querySelectorAll('button')].map((button) => button.textContent);
+      expect(row('<Username>').children[1].textContent).toBe('<mail>@example.test');
+      expect(response.body).not.toContain('<Username>');
+      expect(response.body).not.toContain('<mail>');
+      expect(buttons('<Username>')).toEqual(['Approve', 'Deny']);
+      expect(row('Denied account').children[2].textContent).toBe('Denied');
+      expect(buttons('Denied account')).toEqual(['Approve']);
+      expect(buttons('Revoked account')).toEqual(['Approve', 'Deny']);
+      expect(row('Approved account').children[1].textContent).toBe('Not provided');
+      expect(row('Approved account').children[3].textContent).toBe('User');
+      const gear = row('Approved account').querySelector('summary')!;
+      expect(gear.textContent).toBe('⚙');
+      expect(gear.getAttribute('aria-label')).toBe('Edit role for Approved account');
+      expect(gear.closest('details')).not.toBeNull();
+      expect(row('Microsoft account').children[3].textContent).toBe('Admin');
+      expect(row('Microsoft account').querySelector('summary, button')).toBeNull();
+      for (const element of rows) expect(element.textContent).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/i);
+      const saved = await f.store.get(requester);
+      const refreshed = await f.signIn(requester);
+      const beforeStatusRead = await f.store.get(requester);
+      await f.call('/auth/access-status?format=json', { headers: { cookie: refreshed.cookie } });
+      await f.call('/auth/access-status', { headers: { cookie: refreshed.cookie } });
+      expect(await f.store.get(requester)).toEqual(beforeStatusRead);
+      expect(await f.store.get(requester)).toMatchObject({
+        status: saved!.status, requestedAt: saved!.requestedAt, email: null, username: null,
+      });
+      expect(await f.store.list(0)).toHaveLength(5);
+    });
+
+    it('enforces User reads/Admin writes, current-session role changes, owner protection and unchanged delegated gates', async () => {
+      const f = await requestFixture();
+      const pending = await f.signIn(requester);
+      const owner = await f.ownerSession();
+      const base = `/auth/access-requests/${requester.tenantId}/${requester.userId}`;
+      const review = (path: string, cookie = owner) => f.call(path, {
+        method: 'POST', headers: { cookie, origin },
+      });
+      expect((await review(`${base}/role/admin`)).status).toBe(409);
+      expect((await f.store.get(requester))?.status).toBe('pending');
+      expect((await review(`${base}/approve`)).status).toBe(302);
+      const browser = (await f.signIn(requester)).cookie;
+      const sessionInfo = async () => JSON.parse((await f.call('/auth/session', { headers: { cookie: browser } })).body);
+      expect(await sessionInfo()).toMatchObject({ role: 'user', canWrite: false, canReviewAccess: false });
+      expect((await f.call('/api/sessions', { headers: { cookie: browser } })).status).toBe(200);
+      for (const [method, path] of [
+        ['POST', '/api/sessions'], ['POST', '/api/players'], ['PATCH', '/api/players/1000'],
+        ['DELETE', '/api/players/1000'], ['PUT', '/api/players/1000/scanning-identifier'],
+        ['POST', '/api/check-ins'], ['POST', '/api/sessions/1/check-ins'],
+        ['POST', '/api/sessions/1/players/1000/check-out'], ['POST', '/api/players/1000/move'],
+        ['POST', '/api/games'], ['PATCH', '/api/games/1/result'], ['POST', '/api/games/1/start'],
+        ['PATCH', '/api/games/1/seats/black'], ['DELETE', '/api/games/1'],
+        ['POST', '/api/sessions/1/close'], ['PATCH', '/api/sessions/1'], ['DELETE', '/api/sessions/1'],
+        ['POST', '/api/resources/player'], ['PATCH', '/api/resources/player/1000'], ['DELETE', '/api/resources/player/1000'],
+      ]) {
+        const response = await f.call(path, { method, headers: { cookie: browser, origin } });
+        expect(response.status, `${method} ${path}`).toBe(403);
+        expect(JSON.parse(response.body).code).toBe('read_only');
+      }
+      const mcp = (body: unknown, cookie = browser) => f.call('/mcp', {
+        method: 'POST',
+        headers: { cookie, origin, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: JSON.stringify(body),
+      });
+      const protocol = { jsonrpc: '2.0', id: 1 };
+      const discovery = await mcp({ ...protocol, method: 'tools/list' });
+      expect(discovery.status).toBe(200);
+      const rpcBody = JSON.parse(discovery.body.startsWith('event:')
+        ? discovery.body.split('\n').find((line) => line.startsWith('data: '))!.slice(6)
+        : discovery.body);
+      for (const tool of rpcBody.result.tools.filter((tool: { annotations?: { readOnlyHint?: boolean } }) => !tool.annotations?.readOnlyHint)) {
+        expect((await mcp({ ...protocol, method: 'tools/call', params: { name: tool.name, arguments: {} } })).status, tool.name)
+          .toBe(403);
+      }
+      const read = await mcp({ ...protocol, method: 'tools/call', params: { name: 'club-session-list', arguments: {} } });
+      expect(read.status).toBe(200);
+      expect(read.body).toContain('Synthetic club session');
+      for (const body of [
+        [{ ...protocol, method: 'tools/call', params: { name: 'player-create' } }],
+        { ...protocol, method: 'tools/call', params: { name: 'future-write-tool' } },
+      ]) expect((await mcp(body)).status).toBe(403);
+      expect((await review(`${base}/role/admin`, browser)).status).toBe(403);
+      expect((await review(`${base}/role/admin`, pending.cookie)).status).toBe(401);
+      expect((await review(`${base}/role/admin`)).status).toBe(302);
+      expect(await sessionInfo()).toMatchObject({ role: 'admin', canWrite: true, canReviewAccess: true });
+      expect((await f.call('/api/sessions', { method: 'POST', headers: { cookie: browser, origin } })).status).toBe(201);
+      const another = { ...requester, userId: '22222222-2222-4333-8444-555555555555' };
+      await f.store.request(another, 'Another pending');
+      const anotherBase = `/auth/access-requests/${another.tenantId}/${another.userId}`;
+      expect((await review(`${anotherBase}/approve`, browser)).status).toBe(302);
+      expect((await f.store.get(another))?.role).toBe('user');
+      for (const action of ['deny', 'revoke', 'role/user']) {
+        expect((await review(`/auth/access-requests/${tenantId}/${userId}/${action}`, browser)).status).toBe(403);
+      }
+      const foreignAgent = await token(
+        { ...{ tid: requester.tenantId, oid: requester.userId }, scp: 'access_as_user' },
+        { issuer: `https://login.microsoftonline.com/${requester.tenantId}/v2.0` },
+      );
+      expect((await f.call('/api/sessions', { method: 'POST', headers: { authorization: `Bearer ${foreignAgent}` } })).status).toBe(401);
+      expect((await review(`${base}/role/user`, browser)).status).toBe(302);
+      expect(await sessionInfo()).toMatchObject({ role: 'user', canWrite: false, canReviewAccess: false });
+      expect((await review(`${anotherBase}/deny`, browser)).status).toBe(403);
+      expect((await mcp({ ...protocol, method: 'tools/call', params: { name: 'club-session-create', arguments: {} } })).status).toBe(403);
+      await review(`${base}/revoke`);
+      expect((await f.call('/api/sessions', { headers: { cookie: browser } })).status).toBe(403);
+      const delegated = await token({ scp: 'access_as_user' });
+      expect((await f.call('/api/sessions', { method: 'POST', headers: { authorization: `Bearer ${delegated}` } })).status).toBe(201);
+    });
+
+    it.each(['issuer', 'key-issuer', 'missing-key-issuer', 'nonce', 'audience', 'expired', 'app-only', 'tenant', 'forged', 'state', 'provider-error', 'redemption'])(
+      'rejects invalid common %s without creating a pending request', async (failure) => {
+        const f = await requestFixture();
+        f.idClaims({ tid: foreignTenant, oid: otherId, ...(failure === 'app-only' ? { idtyp: 'app' } : {}) });
+        const options: Parameters<typeof token>[1] = {
+          issuer: `https://login.microsoftonline.com/${failure === 'issuer' ? tenantId : foreignTenant}/v2.0`,
+          ...(failure === 'audience' ? { audience: otherId } : {}),
+          ...(failure === 'expired' ? { expires: initialTime / 1000 - 1 } : {}),
+        };
+        if (failure === 'forged') options.privateKey = (await generateKeyPair('RS256')).privateKey;
+        f.tokenOptions(options);
+        if (failure === 'key-issuer') f.keyIssuer(`https://login.microsoftonline.com/${consumerTenant}/v2.0`);
+        if (failure === 'missing-key-issuer') f.keyIssuer('');
+        if (failure === 'nonce') f.nonce('invalid');
+        if (failure === 'tenant') f.idClaims({ tid: 'not-a-uuid', oid: otherId });
+        if (failure === 'redemption') f.redeem.mockRejectedValueOnce(new Error('Synthetic provider failure'));
+        const { pending, state } = await f.login('/auth/login');
+        const response = await f.call(`/auth/callback?code=synthetic-code&state=${failure === 'state' ? 'invalid' : state}${failure === 'provider-error' ? '&error=access_denied' : ''}`, {
+          headers: { cookie: pending },
+        });
+        expect(response.status).toBe(401);
+        expect(response.body).toContain('No access request was submitted');
+        expect(response.body).not.toContain('Check back soon');
+        expect(await f.store.list(0)).toEqual([]);
+      },
+    );
+
+    it('keeps the ten-minute transaction expiry and allows a fresh request afterward', async () => {
+      const f = await requestFixture();
+      const { pending, state } = await f.login('/auth/login');
+      f.advance(601_000);
+      const expired = await f.call(`/auth/callback?code=synthetic-code&state=${state}`, {
+        headers: { cookie: pending },
+      });
+      expect(expired.status).toBe(401);
+      expect(f.redeem).not.toHaveBeenCalled();
+      expect(await f.store.list(0)).toEqual([]);
+      f.tokenOptions({ expires: initialTime / 1000 + 3600 });
+      const signedIn = await f.signIn(requester);
+      expect(signedIn.response.status).toBe(302);
+      expect((await f.store.get(requester))?.status).toBe('pending');
+    });
+
+    it.each(['get', 'request'] as const)('surfaces callback storage %s outages without issuing an access cookie or reporting success', async (operation) => {
+      const f = await requestFixture();
+      vi.spyOn(f.store, operation).mockRejectedValueOnce(new Error('Synthetic database outage'));
+      const signedIn = await f.signIn(requester);
+      expect(signedIn.response.status).toBe(500);
+      expect(JSON.parse(signedIn.response.body).error).toBe('Synthetic database outage');
+      expect(signedIn.response.headers.location).toBeUndefined();
+      expect(signedIn.cookie).toBe('');
+      expect(signedIn.response.body).not.toContain('Check back soon');
+      expect(signedIn.response.body).not.toContain('No access request was submitted');
+      expect(await f.store.get(requester)).toBeNull();
+      const retried = await f.signIn(requester);
+      expect(retried.response.headers.location).toBe('/auth/access-status');
+      expect((await f.store.get(requester))?.status).toBe('pending');
+    });
+
+    it.each(['approved', 'pending', 'denied', 'revoked'] as const)('uses the saved %s decision when a request races the callback status read', async (status) => {
+      const f = await requestFixture();
+      await f.store.request(requester, 'Synthetic teacher');
+      if (status === 'revoked') {
+        await f.store.review(requester, 'approved', { tenantId, userId });
+      }
+      if (status !== 'pending') {
+        await f.store.review(requester, status, { tenantId, userId });
+      }
+      const saved = await f.store.get(requester);
+      vi.spyOn(f.store, 'get').mockResolvedValueOnce(null);
+      const requestAccess = vi.spyOn(f.store, 'request');
+      const signedIn = await f.signIn(requester);
+      expect(signedIn.response.status).toBe(302);
+      expect(signedIn.response.headers.location).toBe(status === 'approved' ? '/' : '/auth/access-status');
+      expect(requestAccess).toHaveBeenCalledTimes(1);
+      expect(await f.store.get(requester)).toEqual(saved);
+      const page = await f.call('/auth/access-status', { headers: { cookie: signedIn.cookie } });
+      if (status === 'approved') {
+        expect(page.headers.location).toBe('/');
+      } else {
+        expect(page.status).toBe(status === 'pending' ? 200 : 403);
+        expect(page.body).toContain(status === 'pending' ? 'Check back soon'
+          : status === 'denied' ? 'Access request denied' : 'Access revoked');
+        expect(page.body).not.toContain('Request access');
+        if (status !== 'pending') expect(page.body).not.toContain('Check back soon');
+      }
+    });
   });
 
   it.each([

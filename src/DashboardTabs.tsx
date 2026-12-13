@@ -1,13 +1,9 @@
-import { useRef, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { useRef, type KeyboardEvent, type ReactNode } from 'react'
 
 interface DashboardTab {
   id: string
-  label: string
-  action?: {
-    label: string
-    onClick: () => void
-    buttonRef?: RefObject<HTMLButtonElement | null>
-  }
+  label: ReactNode
+  adjacentControl?: ReactNode
 }
 
 export function DashboardTabs({
@@ -40,8 +36,8 @@ export function DashboardTabs({
     <section className="tabbed-workspace">
       <div className="dashboard-toolbar">
         <div role="tablist" aria-label="Dashboard views" className="dashboard-tabs">
-        {tabs.map(({ id, label, action }) => (
-          <div className={`dashboard-tab-item${action ? ' has-action' : ''}`}
+        {tabs.map(({ id, label, adjacentControl }) => (
+          <div className="dashboard-tab-item"
             data-selected={selected === id} key={id}>
             <button
               type="button"
@@ -56,17 +52,7 @@ export function DashboardTabs({
             >
               {label}
             </button>
-            {action && (
-              <button type="button" className="dashboard-tab-config"
-                ref={action.buttonRef}
-                aria-label={action.label}
-                onClick={action.onClick}>
-                <svg aria-hidden="true" viewBox="0 0 24 24">
-                  <circle cx="12" cy="12" r="3.25" />
-                  <path d="M12 2.75v3M12 18.25v3M2.75 12h3M18.25 12h3M5.46 5.46l2.12 2.12M16.42 16.42l2.12 2.12M18.54 5.46l-2.12 2.12M7.58 16.42l-2.12 2.12" />
-                </svg>
-              </button>
-            )}
+            {adjacentControl}
           </div>
         ))}
         </div>

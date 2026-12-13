@@ -137,3 +137,34 @@ CREATE TABLE sqlite_imports (
   table_counts jsonb NOT NULL
 );
 `;
+
+export const accessRequestsSchema = `
+CREATE TABLE access_requests (
+  tenant_id uuid NOT NULL,
+  user_id uuid NOT NULL,
+  display_name text NOT NULL CHECK (length(display_name) BETWEEN 1 AND 120),
+  status text NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'approved', 'denied', 'revoked')),
+  requested_at iso_timestamp NOT NULL,
+  reviewed_at iso_timestamp,
+  reviewer_tenant_id uuid,
+  reviewer_user_id uuid,
+  PRIMARY KEY (tenant_id, user_id),
+  CHECK (
+    (status = 'pending' AND reviewed_at IS NULL
+      AND reviewer_tenant_id IS NULL AND reviewer_user_id IS NULL)
+    OR (status <> 'pending' AND reviewed_at IS NOT NULL
+      AND reviewer_tenant_id IS NOT NULL AND reviewer_user_id IS NOT NULL)
+  )
+);
+CREATE INDEX access_requests_review_queue ON access_requests (status, requested_at);
+`;
+
+export const accessRolesSchema = `
+ALTER TABLE access_requests
+  ADD COLUMN role text NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
+  ADD COLUMN username text,
+  ADD COLUMN email text;
+-- Preserve the full application privileges of approvals predating roles.
+UPDATE access_requests SET role = 'admin' WHERE status = 'approved';
+`;

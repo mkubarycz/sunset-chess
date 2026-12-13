@@ -31,6 +31,7 @@ export function Leaderboard({
   eventId,
   title = 'Current Club Standings',
   readOnly = false,
+  canWrite = true,
 }: {
   refreshKey: number
   variant?: 'default' | 'rail'
@@ -45,6 +46,7 @@ export function Leaderboard({
   eventId?: number
   title?: string
   readOnly?: boolean
+  canWrite?: boolean
 }) {
   const [entries, setEntries] = useState<LeaderboardEntry[]>([])
   const [loading, setLoading] = useState(true)
@@ -190,7 +192,7 @@ export function Leaderboard({
               Session cohorts A-D are fixed. Automatic pairing only matches players within the same cohort.
             </p>}
           </div>
-          {onAddPlayer && <button type="button"
+          {!readOnly && canWrite && onAddPlayer && <button type="button"
             onClick={(event) => onAddPlayer(event.currentTarget)}>{addPlayerLabel}</button>}
         </div>
         <div aria-live="polite">
@@ -232,7 +234,7 @@ export function Leaderboard({
                       {!readOnly && <span className={`leaderboard-player-status status-${entry.checkInStatus ?? 'not-checked-in'}`}>
                         {statusContent(entry)}
                       </span>}
-                      {onMoveWaitingPlayer && entry.checkInStatus === 'waiting' && (
+                      {!readOnly && canWrite && onMoveWaitingPlayer && entry.checkInStatus === 'waiting' && (
                         <button type="button" className="leaderboard-move-player"
                           onClick={(event) => {
                             moveReturnFocusRef.current = event.currentTarget
@@ -243,7 +245,7 @@ export function Leaderboard({
                           Move To...
                         </button>
                       )}
-                      {sessionStandings && !readOnly && onCheckOut
+                      {sessionStandings && !readOnly && canWrite && onCheckOut
                         && ['waiting', 'paired', 'playing', 'available'].includes(entry.checkInStatus ?? '') && (
                         <button type="button" className="leaderboard-check-out secondary"
                           aria-label={`Check out ${entry.name}`}
@@ -255,7 +257,7 @@ export function Leaderboard({
                           {checkingOutId === entry.id ? 'Checking out…' : 'Check out'}
                         </button>
                       )}
-                      {sessionStandings && !readOnly && onCheckIn
+                      {sessionStandings && !readOnly && canWrite && onCheckIn
                         && ['not-checked-in', 'checked-out'].includes(entry.checkInStatus ?? 'not-checked-in') && (
                         <button type="button" className="leaderboard-check-in"
                           disabled={checkingInId !== null || checkingOutId !== null}
@@ -289,9 +291,10 @@ export function Leaderboard({
           </div>
         )}
       </section>
-      {selected && <PlayerCardDialog key={selected.id} player={selected} refreshKey={refreshKey} onClose={close}
+      {!readOnly && selected && <PlayerCardDialog key={`${selected.id}:${canWrite}`} player={selected} refreshKey={refreshKey} onClose={close}
+        readOnly={!canWrite}
         onMutate={() => refresh()} onScanCode={onScanCode} />}
-      {movingPlayer && (
+      {!readOnly && canWrite && movingPlayer && (
         <ModalDialog title={`Move ${movingPlayer.name} to another table`}
           className=" move-player-dialog"
           closeLabel="Close move player dialog"

@@ -11,6 +11,25 @@ const gameId = z.number().int().positive();
 const sessionId = z.number().int().positive();
 const gameResult = z.enum(['1-0', '0-1', '1/2-1/2']);
 
+const readTools = new Set([
+  'contract-discover', 'resource-query', 'resource-get', 'player-list', 'player-get',
+  'leaderboard-list', 'club-session-list', 'player-profile-get', 'game-list', 'game-get',
+]);
+const readMethods = new Set([
+  'initialize', 'ping', 'notifications/initialized', 'notifications/cancelled',
+  'tools/list', 'resources/list', 'resources/templates/list', 'resources/read', 'prompts/list', 'prompts/get',
+]);
+
+/** Fail closed for batches, unknown tools and future protocol methods. */
+export function isReadOnlyMcpRequest(body: unknown): boolean {
+  const parsed = z.object({
+    method: z.string(),
+    params: z.object({ name: z.string().optional() }).passthrough().optional(),
+  }).passthrough().safeParse(body);
+  return parsed.success && (readMethods.has(parsed.data.method)
+    || (parsed.data.method === 'tools/call' && readTools.has(parsed.data.params?.name ?? '')));
+}
+
 function result(value: unknown) {
   return {
     content: [{ type: 'text' as const, text: JSON.stringify(value) }],

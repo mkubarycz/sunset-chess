@@ -131,6 +131,7 @@ export function PlayerCardDialog({
   onMutate,
   confirmDeleteInitially = false,
   onScanCode,
+  readOnly = false,
 }: {
   player: LeaderboardEntry
   refreshKey?: number
@@ -138,6 +139,7 @@ export function PlayerCardDialog({
   onMutate: () => void | Promise<void>
   confirmDeleteInitially?: boolean
   onScanCode?: (player: LeaderboardEntry) => void
+  readOnly?: boolean
 }) {
   const [profile, setProfile] = useState<PlayerProfile | null>(null)
   const [profileError, setProfileError] = useState('')
@@ -184,6 +186,7 @@ export function PlayerCardDialog({
   }, [confirmDeleteInitially, loadProfile, openedGame, player.name, refreshKey])
 
   const saveName = () => {
+    if (readOnly) return Promise.resolve(true)
     if (savePromiseRef.current) return savePromiseRef.current
     let name: string
     try {
@@ -288,7 +291,7 @@ export function PlayerCardDialog({
   }
 
   if (openedGame) {
-    return <GameCard key={openedGame.id} game={openedGame} mode="dialog" onClose={onClose}
+    return <GameCard key={openedGame.id} game={openedGame} mode="dialog" onClose={onClose} management={!readOnly}
       onMutate={async (game) => {
         await onMutate()
         setOpenedGame((current) => current ? { ...current, ...game } : current)
@@ -301,13 +304,13 @@ export function PlayerCardDialog({
       closeLabel="Close player card" initialFocusRef={nameInputRef} onClose={closeAfterSave}>
       <div aria-busy={busy || savingName || openingGame}>
         <div className="player-card-identity">
-          <form className="player-edit-form"
+          {readOnly ? <h2>{profile?.name ?? player.name}</h2> : <form className="player-edit-form"
             onSubmit={(event) => { event.preventDefault(); void saveName() }}>
           <input id="edit-player-name" ref={nameInputRef} maxLength={80} value={editName}
               disabled={busy || openingGame}
               aria-label="Player name" onChange={(event) => setEditName(event.target.value)}
               onBlur={() => void saveName()} />
-          </form>
+          </form>}
           <p className="player-card-meta">
             <span>#{player.id}</span>
             <span title={profile?.scanningIdentifier ?? player.scanningIdentifier ?? String(player.id)}>
@@ -380,7 +383,7 @@ export function PlayerCardDialog({
                 </div>}
           </section>
         </>}
-        <div className="player-delete-zone">
+        {!readOnly && <div className="player-delete-zone">
           {!confirmDelete
             ? <div className="player-card-actions">
                 <button type="button" className="secondary" disabled={busy || savingName}
@@ -399,7 +402,7 @@ export function PlayerCardDialog({
                   <button type="button" className="secondary" onClick={() => setConfirmDelete(false)}>Cancel delete</button>
                 </div>
               </>}
-        </div>
+        </div>}
       </div>
     </ModalDialog>
   )

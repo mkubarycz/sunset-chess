@@ -503,9 +503,9 @@ describe('ChessRepository', () => {
     ]);
     expect((await persisted.getGame(game.id))).toEqual(game);
     expect((await reopened.query('SELECT count(*) AS count FROM postgres_migrations', [])).rows[0])
-      .toEqual({ count: 1 });
+      .toEqual({ count: 3 });
     expect((await db.query('SELECT count(*) AS count FROM postgres_migrations', [])).rows[0])
-      .toEqual({ count: 1 });
+      .toEqual({ count: 3 });
     (await reopened.close());
     (await db.close());
   });

@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { sunsetChessContract } from './data-contract/index.js';
 import { checkDatabase } from './database.js';
 import { DomainError, NotFoundError, StartedGameError, ValidationError } from './errors.js';
-import { createMcpServer } from './mcp.js';
+import { createMcpServer, isReadOnlyMcpRequest } from './mcp.js';
 import type { ChessRepository } from './repository.js';
 import { ResourceService } from './resources.js';
 import type { SunsetAuthentication } from './auth.js';
@@ -150,6 +150,10 @@ export function createSunsetServer(
         });
       }
       if (security.auth && !await security.auth.handle(req, res, url)) return;
+      const canWrite = security.auth ? security.auth.canWrite(req) : true;
+      if (!canWrite && url.pathname !== '/mcp' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method ?? '')) {
+        return sendJson(res, 403, { error: 'User access is read-only. Administrator role required.', code: 'read_only' });
+      }
       if (url.pathname === '/api/contract' || url.pathname === '/.well-known/sunset-chess-contract') {
         if (req.method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed.' });
         return sendJson(res, 200, sunsetChessContract);
@@ -195,6 +199,9 @@ export function createSunsetServer(
           body = await parseJson(req, 64 * 1024);
         } catch (error) {
           return sendJson(res, 400, { error: error instanceof Error ? error.message : 'Invalid JSON body.' });
+        }
+        if (!canWrite && !isReadOnlyMcpRequest(body)) {
+          return sendJson(res, 403, { error: 'User access permits read-only MCP methods and tools only.', code: 'read_only' });
         }
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined, maxRequestBodySize: 64 * 1024,

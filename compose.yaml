@@ -41,6 +41,10 @@ services:
       ENTRA_CLIENT_SECRET: ${ENTRA_CLIENT_SECRET:?Set its client secret}
       SUNSET_CHESS_SESSION_SECRET: ${SUNSET_CHESS_SESSION_SECRET:?Set a random 32-byte base64url key}
       ENTRA_ALLOWED_USER_IDS: ${ENTRA_ALLOWED_USER_IDS:?Explicitly approve development user object IDs}
+      ENTRA_ACCESS_REQUESTS_ENABLED:
+      ENTRA_OWNER_USER_ID:
+      ENTRA_OWNER_BROWSER_TENANT_ID:
+      ENTRA_OWNER_BROWSER_USER_ID:
     depends_on:
       postgres:
         condition: service_healthy
