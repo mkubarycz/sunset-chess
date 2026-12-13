@@ -2,6 +2,7 @@ import '@testing-library/jest-dom/vitest'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
+import { version } from '../package.json'
 import { SettingsMenu } from './SettingsMenu'
 
 describe('SettingsMenu', () => {
@@ -39,7 +40,7 @@ describe('SettingsMenu', () => {
       error="" />)
     const trigger = screen.getByRole('button', { name: 'Settings' })
     await userEvent.click(trigger)
-    expect(screen.getByText('Sunset Chess 1.1.0')).toBeInTheDocument()
+    expect(screen.getByText(`Sunset Chess ${version}`)).toBeInTheDocument()
     await userEvent.click(screen.getByRole('checkbox', { name: /Show diagnostics/ }))
     expect(onDebugChange).toHaveBeenCalledWith(true)
     expect(screen.queryByRole('menuitem')).not.toBeInTheDocument()
@@ -76,7 +77,7 @@ describe('SettingsMenu', () => {
     render(<SettingsMenu canWrite={false} showDebugTools={showDebugTools}
       onDebugChange={onDebugChange} error="Could not save preferences." />)
     await userEvent.click(screen.getByRole('button', { name: 'Settings' }))
-    expect(screen.getByText('Sunset Chess 1.1.0')).toBeInTheDocument()
+    expect(screen.getByText(`Sunset Chess ${version}`)).toBeInTheDocument()
     expect(screen.queryByRole('checkbox', { name: /Show diagnostics/ })).not.toBeInTheDocument()
     expect(screen.queryByText('Show diagnostics/debug tools')).not.toBeInTheDocument()
     expect(screen.getByRole('alert')).toHaveTextContent('Could not save preferences.')
