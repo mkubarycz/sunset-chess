@@ -1,4 +1,4 @@
-# Sunset Chess 1.1.0
+# Sunset Chess 1.1.1
 
 A QR camera scanner with PostgreSQL persistence, Microsoft Entra sign-in, and an
 HTTP/MCP control plane. Camera frames remain in the browser.
@@ -40,6 +40,18 @@ There is no synchronization back to either legacy local instance.
 - Browser sessions use encrypted, HTTP-only cookies, expiry, logout, PKCE,
   state/nonce checks, and same-origin mutation checks. The account menu provides
   sign-out and an expired-session sign-in action.
+- Browser sign-in requests exactly `openid profile` on both authorization and
+  authorization-code redemption, including tenant-specific recovery sign-in.
+  `profile` is required for Microsoft's immutable `oid` claim; authorization
+  continues to use verified tenant/object IDs, never email or `sub` as a fallback.
+  The identity-only transport does not request `email`, `offline_access`, Graph,
+  resource/API scopes or `.default`, call UserInfo, or cache/use refresh tokens.
+  Issuer-provided name/username and optional email (including guest metadata)
+  can still appear in the signed ID token; no extra profile data is fetched.
+  Minimal scopes do **not** bypass school/work administrator-consent or
+  Conditional Access policies, and do not revoke earlier consent grants.
+  See Microsoft's [OIDC scopes](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc)
+  and [`oid` claim requirements](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference).
 - API/MCP agents require approved-user v2 access tokens with the
   `api://<application-client-id>/access_as_user` delegated scope. App-only tokens
   and raw `X-MS-*` headers are not authorization. Unattended identities are not

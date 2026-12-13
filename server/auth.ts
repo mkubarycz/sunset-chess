@@ -4,13 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { PageHeader, ServerNavigation } from './PageHeader.js';
-import {
-  ConfidentialClientApplication,
-  CryptoProvider,
-  ResponseMode,
-  type AuthorizationCodeRequest,
-  type AuthorizationUrlRequest,
-} from '@azure/msal-node';
+import { CryptoProvider } from '@azure/msal-node';
 import {
   createLocalJWKSet,
   createRemoteJWKSet,
@@ -29,7 +23,7 @@ const SESSION_SECONDS = 8 * 60 * 60;
 const LOGIN_SECONDS = 10 * 60;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
-const oidcScopes = ['openid', 'profile', 'email'];
+const oidcScopes = ['openid', 'profile'];
 const shellStyles = readFileSync(new URL('../public/page-shell.css', import.meta.url), 'utf8');
 const shellScript = readFileSync(new URL('../public/page-shell.js', import.meta.url), 'utf8');
 type NavigationIdentity = Parameters<typeof ServerNavigation>[0];
@@ -53,8 +47,15 @@ export interface SunsetAuthentication {
 
 export interface EntraAuthDependencies {
   oidc?: {
-    authorizationUrl(request: AuthorizationUrlRequest): Promise<string>;
-    redeem(request: AuthorizationCodeRequest): Promise<{ idToken: string }>;
+    authorizationUrl(request: {
+      authority: string; redirectUri: string; scopes: string[];
+      state: string; nonce: string; codeChallenge: string;
+      codeChallengeMethod: 'S256'; responseMode: 'query'; prompt: 'select_account';
+    }): Promise<string>;
+    redeem(request: {
+      authority: string; redirectUri: string; scopes: string[];
+      code: string; codeVerifier: string;
+    }): Promise<{ idToken: string }>;
   };
   signingKey?: JWTVerifyGetKey;
   requesterJwks?: JSONWebKeySet;
@@ -237,14 +238,39 @@ export function createEntraAuthentication(
     ? createRemoteJWKSet(new URL('https://login.microsoftonline.com/common/discovery/v2.0/keys'), {
       timeoutDuration: 5000,
     }) : undefined;
-  // A fresh MSAL client per transaction avoids a persistent in-memory token cache.
-  const msal = (selectedAuthority = authority) => new ConfidentialClientApplication({
-    auth: { clientId, authority: selectedAuthority, clientSecret: config.clientSecret },
-    system: { loggerOptions: { piiLoggingEnabled: false, loggerCallback: () => undefined } },
-  });
-  const oidc = dependencies.oidc ?? {
-    authorizationUrl: (request: AuthorizationUrlRequest) => msal(request.authority).getAuthCodeUrl(request),
-    redeem: (request: AuthorizationCodeRequest) => msal(request.authority).acquireTokenByCode(request),
+  // MSAL Node adds offline_access to both legs without a public scope-default override.
+  // This identity-only transport never caches tokens or requests refresh/UserInfo access.
+  const oidc: NonNullable<EntraAuthDependencies['oidc']> = dependencies.oidc ?? {
+    authorizationUrl: async (request) => {
+      const url = new URL(`${request.authority}/oauth2/v2.0/authorize`);
+      url.search = new URLSearchParams({
+        client_id: clientId, response_type: 'code', redirect_uri: request.redirectUri,
+        scope: request.scopes.join(' '), response_mode: request.responseMode,
+        state: request.state, nonce: request.nonce,
+        code_challenge: request.codeChallenge, code_challenge_method: request.codeChallengeMethod,
+        prompt: request.prompt,
+      }).toString();
+      return url.href;
+    },
+    redeem: async (request) => {
+      const response = await fetch(`${request.authority}/oauth2/v2.0/token`, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId, client_secret: config.clientSecret,
+          grant_type: 'authorization_code', code: request.code,
+          redirect_uri: request.redirectUri, code_verifier: request.codeVerifier,
+          scope: request.scopes.join(' '),
+        }),
+      });
+      if (!response.ok) throw new Error('Microsoft token request failed.');
+      const result: unknown = await response.json();
+      if (!result || typeof result !== 'object' || 'error' in result
+        || !('id_token' in result) || typeof result.id_token !== 'string' || !result.id_token.trim()) {
+        throw new Error('Invalid Microsoft token response.');
+      }
+      return { idToken: result.id_token };
+    },
   };
   const crypto = new CryptoProvider();
   const seconds = () => Math.floor(now() / 1000);
@@ -369,7 +395,7 @@ export function createEntraAuthentication(
     try {
       const location = await oidc.authorizationUrl({
         authority: selectedAuthority,
-        redirectUri, scopes: oidcScopes, responseMode: ResponseMode.QUERY,
+        redirectUri, scopes: oidcScopes, responseMode: 'query',
         state, nonce, codeChallenge: pkce.challenge, codeChallengeMethod: 'S256',
         prompt: 'select_account',
       });

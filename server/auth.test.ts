@@ -38,6 +38,7 @@ const servers: Server[] = [];
 
 beforeAll(async () => { keys = await generateKeyPair('RS256'); });
 afterEach(async () => {
+  vi.unstubAllGlobals();
   await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve, reject) => {
     server.close((error) => error ? reject(error) : resolve());
     server.closeAllConnections();
@@ -59,7 +60,10 @@ async function token(
     .sign(options.privateKey ?? keys.privateKey);
 }
 
-async function fixture(overrides: Partial<EntraAuthConfig> = {}, accessRequests?: AccessRequestStore) {
+async function fixture(
+  overrides: Partial<EntraAuthConfig> = {}, accessRequests?: AccessRequestStore,
+  defaultTransport = false,
+) {
   let time = initialTime;
   let authorization: Parameters<NonNullable<EntraAuthDependencies['oidc']>['authorizationUrl']>[0];
   let nonceOverride: string | undefined;
@@ -77,7 +81,7 @@ async function fixture(overrides: Partial<EntraAuthConfig> = {}, accessRequests?
     signingKey: async () => keys.publicKey,
     requesterJwks: { keys: [requesterJwk] },
     accessRequests,
-    oidc: {
+    oidc: defaultTransport ? undefined : {
       authorizationUrl: async (value) => {
         authorization = value;
         const url = new URL(`${issuer}/authorize`);
@@ -121,6 +125,7 @@ async function fixture(overrides: Partial<EntraAuthConfig> = {}, accessRequests?
     return {
       pending,
       state: new URL(start.headers.location!).searchParams.get('state')!,
+      url: new URL(start.headers.location!),
     };
   };
   const session = async (path?: string) => {
@@ -201,13 +206,13 @@ describe('Entra configuration and HTTP security boundary', () => {
   });
 });
 
-describe('MSAL authorization-code transaction and browser session', () => {
+describe('OIDC authorization-code transaction and browser session', () => {
   it('uses cookie-bound state/nonce and S256 PKCE, creates an encrypted finite Secure session', async () => {
     const f = await fixture();
     const { pending, state } = await f.login();
     const args = f.authorization();
     expect(args).toMatchObject({
-      redirectUri: `${origin}/auth/callback`, scopes: ['openid', 'profile', 'email'],
+      redirectUri: `${origin}/auth/callback`, scopes: ['openid', 'profile'],
       codeChallengeMethod: 'S256', responseMode: 'query',
     });
     expect(pending).not.toContain(state);
@@ -217,10 +222,8 @@ describe('MSAL authorization-code transaction and browser session', () => {
     expect(callback.status).toBe(302);
     expect(callback.headers.location).toBe('/');
     const verifier = f.redeem.mock.calls[0]?.[0];
-    // MSAL receives the verifier from the authenticated browser transaction cookie.
     expect(verifier).toBeDefined();
-    const request = verifier as unknown as { codeVerifier: string };
-    expect(createHash('sha256').update(request.codeVerifier).digest('base64url')).toBe(args.codeChallenge);
+    expect(createHash('sha256').update(verifier!.codeVerifier).digest('base64url')).toBe(args.codeChallenge);
     const sessionCookie = callback.headers['set-cookie']![1];
     expect(sessionCookie).toContain('; HttpOnly; SameSite=Lax; Max-Age=3600; Secure');
     expect(sessionCookie).not.toContain(userId);
@@ -386,6 +389,130 @@ describe('MSAL authorization-code transaction and browser session', () => {
   });
 });
 
+describe('default identity-only OIDC HTTP transport', () => {
+  it.each(['legacy', 'common-owner', 'common-requester', 'common-browser-owner', 'tenant-recovery'])(
+    'sends exactly openid profile on both legs for %s, with no email claim required', async (scenario) => {
+      const { db } = await testDatabase();
+      const store = new PostgresAccessRequestStore(db);
+      const requester = {
+        tenantId: '55555555-2222-4333-8444-555555555555', userId: otherId,
+      };
+      const usesRequests = scenario !== 'legacy';
+      const isRequester = scenario === 'common-requester';
+      const isBrowserOwner = scenario === 'common-browser-owner';
+      const identity = isRequester || isBrowserOwner ? requester : { tenantId, userId };
+      const f = await fixture(usesRequests ? {
+        accessRequests: {
+          ownerUserId: userId, ...(isBrowserOwner ? { browserIdentity: requester } : {}),
+        },
+      } : {}, usesRequests ? store : undefined, true);
+      const http = vi.fn<typeof fetch>();
+      vi.stubGlobal('fetch', http);
+      const { pending, state, url } = await f.login(
+        scenario === 'tenant-recovery' ? '/auth/legacy-login' : '/auth/login',
+      );
+      const selectedTenant = scenario.startsWith('common') ? 'common' : tenantId;
+      const selectedAuthority = `https://login.microsoftonline.com/${selectedTenant}`;
+      expect(url.origin + url.pathname).toBe(`${selectedAuthority}/oauth2/v2.0/authorize`);
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        client_id: clientId, response_type: 'code', redirect_uri: `${origin}/auth/callback`,
+        scope: 'openid profile', response_mode: 'query',
+        state, nonce: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+        code_challenge: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+        code_challenge_method: 'S256', prompt: 'select_account',
+      });
+      expect(url.searchParams.getAll('scope')).toEqual(['openid profile']);
+      expect(pending).not.toContain(state);
+      expect(http).not.toHaveBeenCalled();
+      const idToken = await token({ tid: identity.tenantId, oid: identity.userId, nonce: url.searchParams.get('nonce') }, {
+        issuer: `https://login.microsoftonline.com/${identity.tenantId}/v2.0`,
+      });
+      http.mockResolvedValueOnce(Response.json({ id_token: idToken }));
+      const response = await f.call(`/auth/callback?code=synthetic-code&state=${state}`, {
+        headers: { cookie: pending },
+      });
+      expect(response.status).toBe(302);
+      expect(response.headers.location).toBe(isRequester ? '/auth/access-status' : '/');
+      expect(http).toHaveBeenCalledExactlyOnceWith(`${selectedAuthority}/oauth2/v2.0/token`, {
+        method: 'POST', redirect: 'error', signal: expect.any(AbortSignal),
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: expect.any(URLSearchParams),
+      });
+      const form = new URLSearchParams(String(http.mock.calls[0]?.[1]?.body));
+      expect(Object.fromEntries(form)).toEqual({
+        client_id: clientId, client_secret: config.clientSecret,
+        grant_type: 'authorization_code', code: 'synthetic-code',
+        redirect_uri: `${origin}/auth/callback`, code_verifier: expect.stringMatching(/^[A-Za-z0-9_-]{43,128}$/),
+        scope: 'openid profile',
+      });
+      expect(form.getAll('scope')).toEqual(['openid profile']);
+      expect(createHash('sha256').update(form.get('code_verifier')!).digest('base64url'))
+        .toBe(url.searchParams.get('code_challenge'));
+      const cookie = response.headers['set-cookie']!.find((header) => !header.includes('Max-Age=0'))!;
+      expect(cookie).toContain('; HttpOnly; SameSite=Lax; Max-Age=3600; Secure');
+      const headers = { cookie: cookie.split(';')[0] };
+      const status = await f.call(isRequester ? '/auth/access-status?format=json' : '/auth/session', { headers });
+      expect(JSON.parse(status.body)).toMatchObject(isRequester
+        ? { authenticated: true, identity, approved: false, accessStatus: 'pending', owner: false }
+        : { authenticated: true, userId: identity.userId, role: 'admin', canWrite: true, canReviewAccess: usesRequests });
+      if (isRequester) {
+        expect((await f.call('/api/sessions', { headers })).status).toBe(401);
+        expect(await store.get(requester)).toMatchObject({ status: 'pending', username: null, email: null });
+      } else {
+        expect((await f.call('/api/sessions', { headers })).status).toBe(200);
+        expect(await store.list(0)).toEqual([]);
+      }
+      expect(http).toHaveBeenCalledTimes(1);
+      expect(f.redeem).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    'http-error', 'http-redirect', 'oauth-error', 'missing-id-token', 'empty-id-token',
+    'non-string-id-token', 'null-body', 'array-body', 'invalid-json', 'network',
+  ])('fails closed on token %s without creating a request or session', async (failure) => {
+    const { db } = await testDatabase();
+    const store = new PostgresAccessRequestStore(db);
+    const saveRequest = vi.spyOn(store, 'request');
+    const refreshProfile = vi.spyOn(store, 'refreshProfile');
+    const f = await fixture({ accessRequests: { ownerUserId: userId } }, store, true);
+    const http = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', http);
+    const { pending, state, url } = await f.login();
+    const idToken = await token({
+      tid: '55555555-2222-4333-8444-555555555555', oid: otherId, nonce: url.searchParams.get('nonce'),
+    }, { issuer: 'https://login.microsoftonline.com/55555555-2222-4333-8444-555555555555/v2.0' });
+    const body: unknown = failure === 'oauth-error' ? { error: 'invalid_grant', id_token: idToken }
+      : failure === 'missing-id-token' ? {}
+        : failure === 'empty-id-token' ? { id_token: ' ' }
+          : failure === 'non-string-id-token' ? { id_token: 123 }
+            : failure === 'null-body' ? null
+              : failure === 'array-body' ? [{ id_token: idToken }] : { id_token: idToken };
+    if (failure === 'network') {
+      http.mockRejectedValueOnce(new Error('Synthetic private provider failure'));
+    } else {
+      http.mockResolvedValueOnce(failure === 'invalid-json' ? new Response('not-json') : Response.json(body, {
+        status: failure === 'http-error' ? 400 : failure === 'http-redirect' ? 302 : 200,
+      }));
+    }
+    const response = await f.call(`/auth/callback?code=synthetic-code&state=${state}`, {
+      headers: { cookie: pending },
+    });
+    expect(response.status).toBe(401);
+    expect(response.body).toContain('No access request was submitted');
+    expect(response.body).toContain('may require administrator consent');
+    expect(response.body).not.toContain('Check back soon');
+    expect(response.body).not.toContain(idToken);
+    expect(response.body).not.toContain('Synthetic private provider failure');
+    expect(response.headers.location).toBeUndefined();
+    expect(response.headers['set-cookie']).toEqual([expect.stringContaining('Max-Age=0')]);
+    expect(saveRequest).not.toHaveBeenCalled();
+    expect(refreshProfile).not.toHaveBeenCalled();
+    expect(await store.list(0)).toEqual([]);
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('configured authentication and delegated authorization', () => {
   it('permits scoped access by the approved tenant user, including non-browser mutations', async () => {
     const f = await fixture();
@@ -505,7 +632,7 @@ describe('configured authentication and delegated authorization', () => {
       await f.login('/auth/login');
       expect(f.authorization()).toMatchObject({
         authority: 'https://login.microsoftonline.com/common',
-        scopes: ['openid', 'profile', 'email'], codeChallengeMethod: 'S256',
+        scopes: ['openid', 'profile'], codeChallengeMethod: 'S256',
       });
       const owner = await f.ownerSession();
       expect(f.authorization().authority).toBe('https://login.microsoftonline.com/common');
