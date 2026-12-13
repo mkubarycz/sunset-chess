@@ -114,7 +114,9 @@
   .brand-home { gap: 12px; }
   .sunset-chess-logo-compact { width: 112px; }
   .brand-name { font-size: 1.15rem; }
-  .header-actions { width: 100%; justify-content: flex-end; }
+  .header-actions { position: relative; width: 100%; justify-content: flex-end; }
+  .header-actions .nav-menu { position: static; }
+  .nav-menu-panel { box-sizing: border-box; max-width: 100%; }
   .nav-trigger { max-width: min(22rem, calc(100vw - 140px)); }
   .auth-session { max-width: 100%; }
 }

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Synthetic header layout regression</title>
+    <link rel="stylesheet" href="/src/index.css" />
+    <link rel="stylesheet" href="/public/page-shell.css" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <button type="button" id="outside">Outside</button>
+    <script type="module">
+      import React from 'react'
+      import { createRoot } from 'react-dom/client'
+      import { renderToStaticMarkup } from 'react-dom/server'
+      import { PageHeader, ServerNavigation } from '/server/PageHeader.tsx'
+      import { HeaderMenu } from '/src/HeaderMenu.tsx'
+      import { SettingsMenu } from '/src/SettingsMenu.tsx'
+
+      const params = new URLSearchParams(location.search)
+      const name = params.get('name') || 'Synthetic account'
+      const root = document.getElementById('root')
+      if (params.get('mode') === 'ssr') {
+        root.className = 'page-shell'
+        root.style.cssText = 'max-width:74rem;margin:auto;padding:10px 16px'
+        root.innerHTML = renderToStaticMarkup(React.createElement(ServerNavigation, {
+          displayName: name, requiresFreshSignIn: false, approved: true, canReviewAccess: true,
+        }))
+        await import('/public/page-shell.js')
+      } else {
+        createRoot(root).render(React.createElement(PageHeader, {
+          settings: React.createElement(SettingsMenu, {
+            canWrite: true, showDebugTools: false, onDebugChange: () => {}, error: '',
+            canReviewAccess: true,
+            cameraAction: React.createElement('button', { type: 'button' }, 'Start Camera'),
+          }),
+          account: React.createElement('div', { className: 'auth-session' },
+            React.createElement(HeaderMenu, { label: name },
+              React.createElement('p', { className: 'account-name' }, 'Signed in as ', name),
+              React.createElement('button', { type: 'button', className: 'secondary' }, 'Sign out'),
+            )),
+        }))
+      }
+    </script>
+  </body>
+</html>

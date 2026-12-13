@@ -114,6 +114,9 @@ With the feature enabled:
   shows the signed-in user's verified own profile label and an explicit
   **Sign out** action (same-origin POST). Anonymous pages have no account menu;
   pending accounts can sign out but cannot see Settings or club/admin links.
+  On mobile, both dropdowns anchor to the whole navigation row so Settings
+  stays inside the viewport even beside a long account name. Desktop dropdowns
+  retain their own-trigger alignment.
   `/auth/session` exposes a display-only name from signed Microsoft claims or
   the current persisted own profile, never as identity or authorization proof.
   Older cookies with no usable name show **Microsoft account** and explain that
@@ -232,6 +235,9 @@ Open <http://localhost:4180>. Alternatively, `npm run deploy:docker` builds and
 runs both development containers. [compose.yaml](compose.yaml) uses only ports
 4180/55432, containers prefixed `sunset-chess-cloud-development`, and its own
 PostgreSQL volume. It does not reference port 4176 or either legacy volume.
+The four optional access-request/owner settings in [.env.example](.env.example)
+are forwarded to the development web container only when set. Keep them unset
+(not blank) for default allowlist mode.
 
 Use <http://localhost:4180> for authenticated browser development and manual tests.
 After code changes, stop only your own development server, rebuild, and restart
@@ -244,6 +250,17 @@ tests accept only a loopback server and create/drop uniquely named test schemas;
 they never fall back to the application or cloud connection URL. Do not run
 production builds concurrently with HTTP integration tests, because both use
 `dist`.
+
+For synthetic header layout checks only, serve Vite on an unused loopback port
+and open [the fixture](src/test/header-layout.fixture.html). It uses the actual
+React menus and server navigation with synthetic account labels and no API or
+authentication session. [The browser check](src/test/header-layout.browser.mjs)
+exports `checkHeaderLayout(page, origin)` for the existing Playwright browser
+tools: it asserts both dropdown bounds and reachable controls at 375/1024px,
+short/long names, desktop anchors, Escape dismissal and React keyboard focus.
+Use its body as a self-contained browser-tool snippet; that tool does not
+support importing workspace modules.
+This fixture is not a supported authenticated development workflow.
 
 For supervised agents:
 
@@ -331,12 +348,17 @@ by the managed service, `npm run refresh:local` automatically discovers the
 latest point, newest completed matching export job, and exactly one job-window
 database blob; no opaque job/blob GUID arguments are needed. It downloads, validates, restores
 into NEW loopback PostgreSQL storage, verifies/migrates locally, preserves local
-auth/approved roles, rechecks source approvals and env content for concurrent
+auth/approved roles, rechecks previous local approvals and env content for concurrent
 human changes, and only then switches the local connection. Default config is
 the canonical mode-600, Git-ignored/untracked worktree `.env`; archives/reports
 always remain outside all worktrees and shared Documents. The max snapshot age
 must be explicit. Missing/ambiguous/in-progress exports stop without fallback;
-the command does not request BackupNow or trigger a cloud restore. See the
+the command does not request BackupNow or trigger a cloud restore. Stop the
+selected local web app before refresh, then start a fresh process loading the
+replaced env file. There is **no automatic write quiescence**: changes after the
+final access comparison can still be lost. This is an accepted development-only
+concurrent-write limitation, not a proven technical fix; local auth/owner
+configuration and production/local access separation remain preserved. See the
 [managed setup, automatic discovery, exact local command, and manual alternative](docs/database-refresh.md).
 The managed path is not a custom backup job and needs no client PostgreSQL
 firewall opening, NAT, or VNet.

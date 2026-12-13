@@ -200,9 +200,27 @@ The command neither loads env into a shell nor copies production app credentials
 Native PG tools receive local passwords via environment, never argv/logs;
 SQL is repository-generated, not a shell archive.
 
+**Operational sequence: stop the selected local web app, refresh, then start a
+fresh process loading the replaced env file.** Commander stops only the web app
+on 4180 before `--apply`, and keeps it stopped until refresh finishes. Do not
+stop the old PostgreSQL container or either protected legacy SQLite instance.
+On success, use `node --env-file=.env dist-server/index.js` (or the same explicit
+external env path); do not resume an old process with its previous environment
+or use Compose to reconnect to its separate internal database.
+
+**Accepted development-only limitation: no automatic write quiescence.** The
+helper neither stops the web app nor enforces that it stays stopped. Its access
+and env comparison checks remain, but they cannot prevent an approval,
+revocation or demotion made after the final access read from being lost during
+cutover. The operator stop/refresh/fresh-start sequence reduces that risk; it
+is not a proven technical fix or an atomic write barrier. This limitation is
+accepted for the disposable development copy, not for production operations.
+Local Entra settings/configured owner remain preserved, and production access
+records are never imported.
+
 ```bash
 npm run refresh:local
-# Offline dry-run above. After the managed service has exported the latest point:
+# Offline dry-run above. After export, with the selected local web app stopped:
 PATH="/opt/homebrew/opt/libpq@16/bin:$PATH" \
   npm run refresh:local -- --apply --latest --confirm-source "$SOURCE" \
   --max-snapshot-age-hours 168
@@ -244,8 +262,10 @@ The command:
   outside worktrees/build contexts and shared Documents. It rejects symlink
   paths. No archive is uploaded, bind-mounted from Documents, or exposed to CI.
 - Checks PGDMP/native TOC provenance and filters production
-  `access_requests` **data** from the restore list. Unknown application tables
-  require review. Only schema `sunset` is restored; roles/ACL/security labels,
+  `access_requests` **data** from the restore list. Every `TABLE sunset` entry
+  must have a supported identifier and match a known table; quoted, malformed,
+  punctuation-bearing or unknown names fail before restore and require review.
+  Only schema `sunset` is restored; roles/ACL/security labels,
   subscriptions/publications and tablespaces are not imported.
 - Creates a NEW UUID-named `postgres:16` container and labeled volume. Binds only
   `127.0.0.1:55433` (or an explicit free port 55434-65535), never 55432/5432 or
@@ -263,8 +283,10 @@ The command:
   A local owner configuration is not replaced by production approval records.
 - Writes a private verification report and SHA-256 manifest, preserves
   `previous-app.env` for rollback, rechecks the old local access snapshot
-  immediately before the atomic rename, and refuses a concurrent human
-  approval, denial, revocation, or role change. The env-content concurrency check remains and
+  immediately before the atomic rename, and refuses a detected concurrent
+  approval, denial, revocation, or role change. This comparison does not enforce
+  write quiescence; the development-only race described above remains.
+  The env-content concurrency check remains and
   is repeated after the approval query. Only then does it atomically switch
   **DATABASE_URL and `PGSCHEMA=sunset`**.
 
@@ -297,8 +319,8 @@ when no app uses it and explicit retention approval exists.
 The refreshed `127.0.0.1:55433` connection is for a **host-run** Node app. The
 default Compose web service still uses its internal `postgres` hostname and
 does not switch with this private file. The Commander must separately verify
-and stop only the selected development **web app** if it occupies 4180, then
-start the built host app using the same verified local env file:
+and stop only the selected development **web app** before refresh, then after
+successful cutover start a fresh built host app using the same verified local env file:
 `node --env-file=.env dist-server/index.js` (or its explicit external path).
 Do not stop the old PostgreSQL container or either legacy SQLite instance, and
 do not use `compose up` as a shortcut that silently reconnects to the old DB.

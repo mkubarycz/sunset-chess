@@ -272,8 +272,9 @@ export function archiveRestoreList(list: string, config: BackupConfig) {
   const output = list.split('\n').map((line) => {
     if (line.startsWith(';') || !line.trim()) return line;
     if (!/^\d+; \d+ \d+ /.test(line)) throw new Error('Invalid native archive TOC.');
-    const table = /^\d+; \d+ \d+ TABLE sunset ([a-zA-Z0-9_]+) /.exec(line)?.[1];
-    if (table) {
+    if (/^\d+; \d+ \d+ TABLE sunset(?:\s|$)/.test(line)) {
+      const table = /^\d+; \d+ \d+ TABLE sunset ([a-zA-Z0-9_]+) \S+$/.exec(line)?.[1];
+      if (!table) throw new Error('Unsupported application table identifier in managed archive; review its data/authority boundary first.');
       if (!archiveTables.includes(table)) throw new Error('Unexpected application table in managed archive; review its data/authority boundary first.');
       tables.add(table);
     }

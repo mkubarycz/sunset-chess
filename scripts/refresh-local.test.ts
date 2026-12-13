@@ -408,6 +408,21 @@ describe('guarded local managed refresh', () => {
 });
 
 describe('refresh target, format, and authority guards', () => {
+  it.each(['additional-authority', '"additional authority"', '"access_requests"', 'access_requests-extra', 'access_requests.extra', 'access_requests/extra', 'access_requests extra'])(
+    'rejects every unsupported TABLE sunset identifier (%s), rather than leaving it in the restore list',
+    (name) => {
+      expect(() => archiveRestoreList(`${toc}\n999; 1259 100 TABLE sunset ${name} cloud_owner`, readBackupConfig()))
+        .toThrow(/identifier|authority/);
+    },
+  );
+
+  it('retains known tables but excludes production access data', () => {
+    const selection = archiveRestoreList(toc, readBackupConfig());
+    for (const table of tables) expect(selection).toContain(` TABLE sunset ${table} cloud_owner`);
+    expect(selection.split('\n').find((line) => line.includes('TABLE DATA sunset access_requests')))
+      .toMatch(/^;/);
+  });
+
   it('rejects protected/exposed/test ports, production audience and nonlocal URLs before any Azure query', async () => {
     const f = fixture();
     await expect(refreshLocal(f.config, { ...f.options, maxSnapshotAgeHours: Number.NaN }, f.dependencies))
